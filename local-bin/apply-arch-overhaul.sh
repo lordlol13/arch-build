@@ -82,10 +82,30 @@ udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x10de
 udevadm settle
 ok "Reloaded udev rules and triggered NVIDIA PCI runtime PM."
 
-# Disable nvidia-hibernate.service (ZRAM-only swap cannot hibernate); keep suspend/resume
-systemctl disable nvidia-hibernate.service
-systemctl enable nvidia-suspend.service nvidia-resume.service
-ok "Disabled nvidia-hibernate.service; kept nvidia-suspend/resume enabled."
+# Disable nvidia-hibernate/suspend/resume services:
+# - ZRAM-only swap cannot hibernate
+# - NVIDIA 615+ has UseKernelSuspendNotifiers=1 enabled by default (/proc/driver/nvidia/suspend does not exist)
+systemctl disable nvidia-hibernate.service nvidia-suspend.service nvidia-resume.service 2>/dev/null || true
+ok "Disabled legacy nvidia-{hibernate,suspend,resume}.service (kernel suspend notifiers active)."
+
+# Ensure Acer Nitro lid state ('open') and Intel LPSS I2C touchpad controller power ('on')
+# are re-asserted after every s2idle suspend resume (systemd-tmpfiles only runs at boot).
+cat <<'EOF' > /etc/systemd/system/acer-nitro-resume.service
+[Unit]
+Description=Restore Acer Nitro NL16-71G ACPI lid state and I2C touchpad power after suspend
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sh -c 'echo open > /sys/module/button/parameters/lid_init_state 2>/dev/null || true; echo on > /sys/bus/pci/devices/0000:00:15.0/power/control 2>/dev/null || true; echo on > /sys/bus/platform/devices/i2c_designware.2/power/control 2>/dev/null || true'
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+EOF
+chmod 0644 /etc/systemd/system/acer-nitro-resume.service
+systemctl daemon-reload
+systemctl enable acer-nitro-resume.service
+ok "Installed and enabled acer-nitro-resume.service for post-s2idle wake recovery."
 
 # ==============================================================================
 # 2. Security, Firewall, Sysctl, Hosts, Autologin & OOMD Hardening
@@ -202,9 +222,60 @@ else
 fi
 
 # ==============================================================================
-# 3. Fix Active Partial Upgrade & Package Hygiene
+# 3. Update /etc/kernel/cmdline & Rebuild Active Linux UKI Immediately
+#    (Runs BEFORE pacman -Syu so Acer Nitro s2idle/keyboard/lid flags are
+#     embedded in the UKI even if package downloads are interrupted)
 # ==============================================================================
-info "3/4: Resolving partial upgrade (mesa/vulkan-intel) and installing packages..."
+info "3/5: Updating /etc/kernel/cmdline with Acer Nitro flags and rebuilding active Linux UKI..."
+
+EXPECTED_ROOT="root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d"
+if [[ ! -f /etc/kernel/cmdline ]] || ! grep -q "${EXPECTED_ROOT}" /etc/kernel/cmdline; then
+  die "Safety abort: /etc/kernel/cmdline does not contain expected ${EXPECTED_ROOT}. Refusing to overwrite."
+fi
+
+backup_file /etc/kernel/cmdline
+cat <<'EOF' > /etc/kernel/cmdline
+root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open i8042.reset i8042.nomux i8042.nopnp i8042.kbdreset
+EOF
+chmod 0644 /etc/kernel/cmdline
+ok "Updated /etc/kernel/cmdline with root/zswap + Acer Nitro flags."
+
+# Configure linux.preset for both default and fallback UKIs
+backup_file /etc/mkinitcpio.d/linux.preset
+cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
+# mkinitcpio preset file for the 'linux' package
+
+#ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux"
+
+PRESETS=('default' 'fallback')
+
+#default_config="/etc/mkinitcpio.conf"
+default_uki="/boot/EFI/Linux/arch-linux.efi"
+default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
+
+#fallback_config="/etc/mkinitcpio.conf"
+fallback_uki="/boot/EFI/Linux/arch-linux-fallback.efi"
+fallback_options="-S autodetect"
+EOF
+chmod 0644 /etc/mkinitcpio.d/linux.preset
+
+mkdir -p /boot/EFI/Linux
+if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  mkinitcpio -p linux
+  ok "Rebuilt arch-linux.efi and arch-linux-fallback.efi with updated /etc/kernel/cmdline."
+fi
+
+# ==============================================================================
+# 4. Fix Active Partial Upgrade & Package Hygiene
+# ==============================================================================
+info "4/5: Resolving partial upgrade (mesa/vulkan-intel) and installing packages..."
+
+# Remove stale pacman db.lck if no pacman process is running
+if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
+  warn "Removing stale /var/lib/pacman/db.lck (no running pacman process)."
+  rm -f /var/lib/pacman/db.lck
+fi
 
 # Full upgrade first using current working mirrors to fix mesa vs vulkan-intel mismatch
 pacman -Syu --noconfirm
@@ -248,50 +319,9 @@ systemctl enable --now reflector.timer
 ok "Configured /etc/xdg/reflector/reflector.conf and enabled reflector.timer."
 
 # ==============================================================================
-# 4. Reconcile GRUB + UKI Boot & Enable Fallback + LTS UKIs
+# 5. Configure Fallback + LTS UKIs & Rebuild All Presets
 # ==============================================================================
-info "4/4: Updating UKI kernel cmdline and enabling default+fallback UKIs for linux & linux-lts..."
-
-# Boot chain audit findings (DO NOT uninstall grub!):
-# - UEFI Boot0000 boots ESP /dev/nvme0n1p5 (/boot) -> GRUB 2.16.
-# - /etc/grub.d/10_linux is non-executable; /etc/grub.d/15_uki runs GRUB's
-#   dynamic `uki` command, which auto-discovers all /boot/EFI/Linux/*.efi UKIs
-#   and boots systemd-stub with /etc/kernel/cmdline embedded in each UKI.
-# - Because GRUB boots UKIs, /etc/default/grub GRUB_CMDLINE_LINUX_DEFAULT was
-#   never applied; putting those Acer Nitro flags into /etc/kernel/cmdline
-#   activates them cleanly across all UKIs without touching the GRUB binary.
-
-EXPECTED_ROOT="root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d"
-if [[ ! -f /etc/kernel/cmdline ]] || ! grep -q "${EXPECTED_ROOT}" /etc/kernel/cmdline; then
-  die "Safety abort: /etc/kernel/cmdline does not contain expected ${EXPECTED_ROOT}. Refusing to overwrite."
-fi
-
-backup_file /etc/kernel/cmdline
-cat <<'EOF' > /etc/kernel/cmdline
-root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open i8042.reset i8042.nomux i8042.nopnp i8042.kbdreset
-EOF
-chmod 0644 /etc/kernel/cmdline
-ok "Updated /etc/kernel/cmdline with root/zswap + Acer Nitro flags."
-
-# Configure linux.preset for both default and fallback UKIs
-backup_file /etc/mkinitcpio.d/linux.preset
-cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
-# mkinitcpio preset file for the 'linux' package
-
-#ALL_config="/etc/mkinitcpio.conf"
-ALL_kver="/boot/vmlinuz-linux"
-
-PRESETS=('default' 'fallback')
-
-#default_config="/etc/mkinitcpio.conf"
-default_uki="/boot/EFI/Linux/arch-linux.efi"
-default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
-
-#fallback_config="/etc/mkinitcpio.conf"
-fallback_uki="/boot/EFI/Linux/arch-linux-fallback.efi"
-fallback_options="-S autodetect"
-EOF
-chmod 0644 /etc/mkinitcpio.d/linux.preset
+info "5/5: Configuring linux-lts UKI preset and rebuilding all UKIs..."
 
 # Configure linux-lts.preset for UKIs in /boot/EFI/Linux/ (instead of legacy initramfs .img)
 backup_file /etc/mkinitcpio.d/linux-lts.preset
@@ -331,7 +361,7 @@ done
 ok "Built and verified all 4 UKIs in /boot/EFI/Linux/ (GRUB 15_uki will auto-detect them)."
 
 # ==============================================================================
-# 5. Post-Apply Verification Report
+# 6. Post-Apply Verification Report
 # ==============================================================================
 info "Running post-apply verification checks..."
 
@@ -393,6 +423,7 @@ echo "--- Systemd Unit States ---"
 for unit in \
   paccache.timer \
   reflector.timer \
+  acer-nitro-resume.service \
   nvidia-hibernate.service \
   nvidia-suspend.service \
   nvidia-resume.service \
