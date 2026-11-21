@@ -99,16 +99,25 @@ ok "Reloaded udev rules, initialized GSP, and triggered NVIDIA PCI runtime PM."
 systemctl disable nvidia-hibernate.service nvidia-suspend.service nvidia-resume.service 2>/dev/null || true
 ok "Disabled legacy nvidia-{hibernate,suspend,resume}.service (kernel suspend notifiers active)."
 
-# Ensure Acer Nitro lid state ('open') and Intel LPSS I2C touchpad controller power ('on')
-# are re-asserted after every s2idle suspend resume (systemd-tmpfiles only runs at boot).
+# Ensure Acer Nitro lid state ('open'), PS/2 keyboard wake ('enabled'), and Intel LPSS I2C touchpad controller power ('on')
+# are configured at boot and re-asserted after every s2idle suspend resume.
+cat <<'EOF' > /etc/tmpfiles.d/acpi-lid-fix.conf
+# Force ACPI lid state to 'open', keep I2C touchpad controller awake, and enable PS/2 keyboard wake
+w /sys/module/button/parameters/lid_init_state - - - - open
+w /sys/bus/pci/devices/0000:00:15.0/power/control - - - - on
+w /sys/bus/platform/devices/i2c_designware.2/power/control - - - - on
+w /sys/devices/platform/i8042/serio0/power/wakeup - - - - enabled
+EOF
+chmod 0644 /etc/tmpfiles.d/acpi-lid-fix.conf
+
 cat <<'EOF' > /etc/systemd/system/acer-nitro-resume.service
 [Unit]
-Description=Restore Acer Nitro NL16-71G ACPI lid state and I2C touchpad power after suspend
+Description=Restore Acer Nitro NL16-71G ACPI lid state, keyboard wake, and I2C touchpad power after suspend
 After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/sh -c 'echo open > /sys/module/button/parameters/lid_init_state 2>/dev/null || true; echo on > /sys/bus/pci/devices/0000:00:15.0/power/control 2>/dev/null || true; echo on > /sys/bus/platform/devices/i2c_designware.2/power/control 2>/dev/null || true'
+ExecStart=/usr/bin/sh -c 'echo open > /sys/module/button/parameters/lid_init_state 2>/dev/null || true; echo on > /sys/bus/pci/devices/0000:00:15.0/power/control 2>/dev/null || true; echo on > /sys/bus/platform/devices/i2c_designware.2/power/control 2>/dev/null || true; echo enabled > /sys/devices/platform/i8042/serio0/power/wakeup 2>/dev/null || true'
 
 [Install]
 WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
@@ -213,15 +222,17 @@ if ! grep -qE '^127\.0\.1\.1[[:space:]]+muzaffar([[:space:]]|$)' /etc/hosts; the
 fi
 ok "Ensured '127.0.1.1 muzaffar' exists in /etc/hosts."
 
-# Disable passwordless TTY1 autologin so password is required before Hyprland starts
+# Ensure TTY1 autologin is enabled so Hyprland starts immediately on power-on via ~/.bash_profile
 AUTOLOGIN_CONF="/etc/systemd/system/getty@tty1.service.d/autologin.conf"
-if [[ -f "${AUTOLOGIN_CONF}" ]]; then
-  backup_file "${AUTOLOGIN_CONF}"
-  rm -f "${AUTOLOGIN_CONF}"
-  rmdir --ignore-fail-on-non-empty /etc/systemd/system/getty@tty1.service.d 2>/dev/null || true
-fi
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+cat <<'EOF' > "${AUTOLOGIN_CONF}"
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin aloha %I $TERM
+EOF
+chmod 0644 "${AUTOLOGIN_CONF}"
 systemctl daemon-reload
-ok "Removed TTY1 autologin drop-in and reloaded systemd."
+ok "Configured TTY1 autologin drop-in for instant Hyprland startup and reloaded systemd."
 
 # Enable systemd-oomd.service (PSI verified present; Arch defaults do not force
 # ManagedOOMSwap=kill on slices, making default oomd safe alongside ZRAM)
@@ -234,7 +245,7 @@ fi
 
 # ==============================================================================
 # 3. Update /etc/kernel/cmdline & Rebuild Active Linux UKI Immediately
-#    (Runs BEFORE pacman -Syu so Acer Nitro s2idle/keyboard/lid flags are
+#    (Runs BEFORE pacman -Syu so Acer Nitro s2idle/lid flags are
 #     embedded in the UKI even if package downloads are interrupted)
 # ==============================================================================
 info "3/5: Updating /etc/kernel/cmdline with Acer Nitro flags and rebuilding active Linux UKI..."
@@ -246,10 +257,10 @@ fi
 
 backup_file /etc/kernel/cmdline
 cat <<'EOF' > /etc/kernel/cmdline
-root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open i8042.reset i8042.nomux i8042.nopnp i8042.kbdreset
+root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open
 EOF
 chmod 0644 /etc/kernel/cmdline
-ok "Updated /etc/kernel/cmdline with root/zswap + Acer Nitro flags."
+ok "Updated /etc/kernel/cmdline with root/zswap + button.lid_init_state=open."
 
 # Configure linux.preset for single clean default UKI (avoids duplicate "Arch Linux" entries in GRUB 15_uki)
 backup_file /etc/mkinitcpio.d/linux.preset
@@ -382,10 +393,10 @@ sysctl \
 
 echo "--- /etc/hosts & TTY1 Autologin ---"
 cat /etc/hosts
-if [[ -e "${AUTOLOGIN_CONF}" ]]; then
-  warn "Autologin file still exists: ${AUTOLOGIN_CONF}"
+if [[ -s "${AUTOLOGIN_CONF}" ]]; then
+  ok "TTY1 autologin drop-in is active: ${AUTOLOGIN_CONF}"
 else
-  ok "TTY1 autologin drop-in is removed."
+  warn "Autologin file missing: ${AUTOLOGIN_CONF}"
 fi
 
 echo "--- Systemd Unit States ---"
