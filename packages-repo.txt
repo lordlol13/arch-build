@@ -28,6 +28,7 @@ hyprsunset
 imv
 intel-media-driver
 intel-ucode
+jq
 kitty
 linux
 linux-firmware
@@ -45,6 +46,7 @@ nvidia-utils
 nvtop
 obsidian
 openssh
+pacman-contrib
 pipewire
 pipewire-alsa
 pipewire-jack

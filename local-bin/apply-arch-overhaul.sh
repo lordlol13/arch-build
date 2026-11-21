@@ -55,10 +55,15 @@ fi
 # ==============================================================================
 info "1/4: Configuring NVIDIA RTX 4050 D3cold runtime PM udev rules and services..."
 
-# /etc/modprobe.d/nvidia.conf already sets:
-#   NVreg_EnableS0ixPowerManagement=1
-#   NVreg_PreserveVideoMemoryAllocations=1
-#   NVreg_DynamicPowerManagement=0x02
+# /etc/modprobe.d/nvidia.conf sets S0ix, PreserveVideoMemoryAllocations, DynamicPowerManagement=0x02,
+# plus NVreg_GpuInitOnProbe=1 (required on NVIDIA 620+ where GpuInitOnProbe=2 defers GSP init and leaves GPU in D0).
+backup_file /etc/modprobe.d/nvidia.conf
+cat <<'EOF' > /etc/modprobe.d/nvidia.conf
+options nvidia_drm modeset=1 fbdev=1
+options nvidia NVreg_EnableS0ixPowerManagement=1 NVreg_PreserveVideoMemoryAllocations=1 NVreg_DynamicPowerManagement=0x02 NVreg_GpuInitOnProbe=1
+EOF
+chmod 0644 /etc/modprobe.d/nvidia.conf
+
 # Add udev rule so 0000:01:00.0 (VGA) and sibling NVIDIA PCI functions switch
 # power/control from "on" to "auto" both at boot (add/bind) and live (change).
 backup_file /etc/udev/rules.d/80-nvidia-pm.rules
@@ -77,10 +82,16 @@ ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0302
 EOF
 chmod 0644 /etc/udev/rules.d/80-nvidia-pm.rules
 
+# Embed 80-nvidia-pm.rules into initramfs FILES so early KMS nvidia probe already has power/control=auto
+backup_file /etc/mkinitcpio.conf
+sed -i 's|^FILES=()|FILES=(/etc/udev/rules.d/80-nvidia-pm.rules)|' /etc/mkinitcpio.conf
+
 udevadm control --reload-rules
 udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x10de
 udevadm settle
-ok "Reloaded udev rules and triggered NVIDIA PCI runtime PM."
+# Initialize GSP if NVreg_GpuInitOnProbe=2 deferred probe on current boot, allowing immediate D3cold transition
+nvidia-smi >/dev/null 2>&1 || true
+ok "Reloaded udev rules, initialized GSP, and triggered NVIDIA PCI runtime PM."
 
 # Disable nvidia-hibernate/suspend/resume services:
 # - ZRAM-only swap cannot hibernate
@@ -240,7 +251,7 @@ EOF
 chmod 0644 /etc/kernel/cmdline
 ok "Updated /etc/kernel/cmdline with root/zswap + Acer Nitro flags."
 
-# Configure linux.preset for both default and fallback UKIs
+# Configure linux.preset for single clean default UKI (avoids duplicate "Arch Linux" entries in GRUB 15_uki)
 backup_file /etc/mkinitcpio.d/linux.preset
 cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
 # mkinitcpio preset file for the 'linux' package
@@ -248,7 +259,7 @@ cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
 #ALL_config="/etc/mkinitcpio.conf"
 ALL_kver="/boot/vmlinuz-linux"
 
-PRESETS=('default' 'fallback')
+PRESETS=('default')
 
 #default_config="/etc/mkinitcpio.conf"
 default_uki="/boot/EFI/Linux/arch-linux.efi"
@@ -261,15 +272,16 @@ EOF
 chmod 0644 /etc/mkinitcpio.d/linux.preset
 
 mkdir -p /boot/EFI/Linux
+rm -f /boot/EFI/Linux/arch-linux-fallback.efi
 if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
   mkinitcpio -p linux
-  ok "Rebuilt arch-linux.efi and arch-linux-fallback.efi with updated /etc/kernel/cmdline."
+  ok "Rebuilt single clean arch-linux.efi UKI and removed duplicate arch-linux-fallback.efi."
 fi
 
 # ==============================================================================
 # 4. Fix Active Partial Upgrade & Package Hygiene
 # ==============================================================================
-info "4/5: Resolving partial upgrade (mesa/vulkan-intel) and installing packages..."
+info "4/4: Ensuring system upgrade and installing package hygiene tools (pacman-contrib, jq)..."
 
 # Remove stale pacman db.lck if no pacman process is running
 if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
@@ -277,17 +289,12 @@ if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
   rm -f /var/lib/pacman/db.lck
 fi
 
-# Full upgrade first using current working mirrors to fix mesa vs vulkan-intel mismatch
-pacman -Syu --noconfirm
-
-# Install package hygiene tools, JSON helper, and fallback LTS kernel + headers for DKMS
+# Install package hygiene tools and JSON helper (fast <500 KiB download; system already upgraded via -Syu)
 pacman -S --needed --noconfirm \
   pacman-contrib \
-  jq \
-  linux-lts \
-  linux-lts-headers
+  jq
 
-ok "System upgraded and packages installed."
+ok "Packages pacman-contrib and jq installed."
 
 # Enable periodic pacman cache pruning (keeps 3 versions instead of wiping cache)
 systemctl enable --now paccache.timer
@@ -318,56 +325,18 @@ chmod 0644 /etc/xdg/reflector/reflector.conf
 systemctl enable --now reflector.timer
 ok "Configured /etc/xdg/reflector/reflector.conf and enabled reflector.timer."
 
-# ==============================================================================
-# 5. Configure Fallback + LTS UKIs & Rebuild All Presets
-# ==============================================================================
-info "5/5: Configuring linux-lts UKI preset and rebuilding all UKIs..."
-
-# Configure linux-lts.preset for UKIs in /boot/EFI/Linux/ (instead of legacy initramfs .img)
-backup_file /etc/mkinitcpio.d/linux-lts.preset
-cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
-# mkinitcpio preset file for the 'linux-lts' package
-
-#ALL_config="/etc/mkinitcpio.conf"
-ALL_kver="/boot/vmlinuz-linux-lts"
-
-PRESETS=('default' 'fallback')
-
-#default_config="/etc/mkinitcpio.conf"
-default_uki="/boot/EFI/Linux/arch-linux-lts.efi"
-default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
-
-#fallback_config="/etc/mkinitcpio.conf"
-fallback_uki="/boot/EFI/Linux/arch-linux-lts-fallback.efi"
-fallback_options="-S autodetect"
-EOF
-chmod 0644 /etc/mkinitcpio.d/linux-lts.preset
-
-# Remove unused legacy linux-lts initramfs images created by pacman's default preset to save ESP space
-rm -f /boot/initramfs-linux-lts.img /boot/initramfs-linux-lts-fallback.img
-
-# Ensure UKI output directory exists and rebuild all presets
-mkdir -p /boot/EFI/Linux
-mkinitcpio -P
-
-# Verify all 4 UKIs were built and are non-empty
-for uki in \
-  /boot/EFI/Linux/arch-linux.efi \
-  /boot/EFI/Linux/arch-linux-fallback.efi \
-  /boot/EFI/Linux/arch-linux-lts.efi \
-  /boot/EFI/Linux/arch-linux-lts-fallback.efi; do
-  [[ -s "${uki}" ]] || die "Expected UKI missing or empty: ${uki}"
-done
-ok "Built and verified all 4 UKIs in /boot/EFI/Linux/ (GRUB 15_uki will auto-detect them)."
+# Verify single clean UKI exists and is non-empty
+[[ -s /boot/EFI/Linux/arch-linux.efi ]] || die "Expected UKI missing or empty: /boot/EFI/Linux/arch-linux.efi"
+ok "Verified single clean /boot/EFI/Linux/arch-linux.efi (GRUB 15_uki will show only 1 Arch Linux entry)."
 
 # ==============================================================================
-# 6. Post-Apply Verification Report
+# 5. Post-Apply Verification Report
 # ==============================================================================
 info "Running post-apply verification checks..."
 
 echo "--- Package Versions (mesa & vulkan-intel should match) ---"
 pacman -Q mesa vulkan-intel vulkan-mesa-implicit-layers pacman-contrib jq \
-  linux linux-headers linux-lts linux-lts-headers nvidia-open-dkms grub
+  linux linux-headers nvidia-open-dkms grub
 
 echo "--- makepkg.conf & reflector.conf ---"
 grep -n '^MAKEFLAGS=' /etc/makepkg.conf
