@@ -1,0 +1,4 @@
+# Prevent Intel LPSS I2C controller (i2c_designware.2 / 0000:00:15.0) from 1s runtime autosuspend
+# which causes 'i2c_dw_handle_tx_abort: lost arbitration' and touchpad freezes on Acer Nitro NL16-71G
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:00:15.*", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="i2c_designware.*", ATTR{power/control}="on"

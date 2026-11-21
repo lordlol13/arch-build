@@ -1,0 +1,30 @@
+# Secrets, credentials, and private keys
+.ssh/
+.gnupg/
+*.key
+*.pem
+*.p12
+*.pfx
+*secret*
+*token*
+*.env
+.env*
+
+# Caches, logs, and temporary runtime files
+.cache/
+__pycache__/
+*.pyc
+Cache/
+Code Cache/
+GPUCache/
+*.log
+*.tmp
+*.pid
+*.sock
+*.swp
+*~
+
+# Large third-party binaries
+agy
+agy.*
+*.old

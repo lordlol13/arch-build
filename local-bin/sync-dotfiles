@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent snapshot script for custom Arch Linux + Hyprland + Quickshell setup.
+# Usage:
+#   sync-dotfiles            # Snapshot configs, scripts, /etc files, and package lists
+#   sync-dotfiles --commit   # Snapshot and commit changes in ~/dotfiles if any
+
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/dotfiles}"
+CONFIG_SRC="${XDG_CONFIG_HOME:-$HOME/.config}"
+AUTO_COMMIT=0
+
+if [[ "${1:-}" == "--commit" ]]; then
+    AUTO_COMMIT=1
+elif [[ -n "${1:-}" ]]; then
+    echo "Usage: $0 [--commit]" >&2
+    exit 1
+fi
+
+mkdir -p \
+    "$DOTFILES_DIR/config" \
+    "$DOTFILES_DIR/home" \
+    "$DOTFILES_DIR/local-bin" \
+    "$DOTFILES_DIR/etc"
+
+# Helper: copy a directory from ~/.config preserving symlinks (never dereferencing /dev/dri/*)
+# and excluding transient caches or bytecode.
+sync_config_dir() {
+    local rel="$1"
+    local src="$CONFIG_SRC/$rel"
+    local dst="$DOTFILES_DIR/config/$rel"
+
+    if [[ ! -d "$src" ]]; then
+        return 0
+    fi
+
+    rm -rf "$dst"
+    mkdir -p "$dst"
+
+    if command -v rsync >/dev/null 2>&1; then
+        rsync -a --links --delete \
+            --exclude '__pycache__/' \
+            --exclude '*.pyc' \
+            --exclude 'Cache/' \
+            --exclude 'Code Cache/' \
+            --exclude 'GPUCache/' \
+            --exclude '*.log' \
+            --exclude '*.tmp' \
+            --exclude '*.pid' \
+            --exclude '*.sock' \
+            "$src/" "$dst/"
+    else
+        # Pure coreutils fallback preserving symlinks without dereferencing targets
+        (
+            cd "$src"
+            find . -mindepth 1 \
+                \( -name '__pycache__' -o -name 'Cache' -o -name 'Code Cache' -o -name 'GPUCache' \) -prune -o \
+                ! -name '*.pyc' ! -name '*.log' ! -name '*.tmp' ! -name '*.pid' ! -name '*.sock' \
+                -print0 | while IFS= read -r -d '' entry; do
+                    local clean="${entry#./}"
+                    if [[ -d "$entry" && ! -L "$entry" ]]; then
+                        mkdir -p "$dst/$clean"
+                    else
+                        mkdir -p "$dst/$(dirname "$clean")"
+                        cp -aP "$entry" "$dst/$clean"
+                    fi
+                done
+        )
+    fi
+}
+
+# 1. User configs (~/.config/*)
+# Guard against empty/masked ~/.config overlays so existing snapshots are never wiped.
+if [[ -d "$CONFIG_SRC/hypr" || -d "$CONFIG_SRC/quickshell" ]]; then
+    for dir in hypr quickshell kitty nvim mpv yazi fastfetch gtk-3.0 gtk-4.0; do
+        sync_config_dir "$dir"
+    done
+
+    # For Obsidian, snapshot ONLY user-flags.conf (never Electron/Chromium caches or cookies)
+    if [[ -f "$CONFIG_SRC/obsidian/user-flags.conf" ]]; then
+        mkdir -p "$DOTFILES_DIR/config/obsidian"
+        cp -a "$CONFIG_SRC/obsidian/user-flags.conf" "$DOTFILES_DIR/config/obsidian/user-flags.conf"
+    fi
+else
+    echo "[warn] $CONFIG_SRC appears empty or masked; preserving existing $DOTFILES_DIR/config snapshot." >&2
+fi
+
+# 2. Custom user scripts (~/.local/bin) — explicit allowlist (NEVER copy agy binaries)
+CUSTOM_SCRIPTS=(
+    notify-send
+    set-video-wallpaper
+    take-screenshot
+    apply-arch-overhaul.sh
+    sync-dotfiles
+)
+
+for script in "${CUSTOM_SCRIPTS[@]}"; do
+    if [[ -f "$HOME/.local/bin/$script" ]]; then
+        cp -a "$HOME/.local/bin/$script" "$DOTFILES_DIR/local-bin/$script"
+    fi
+done
+
+# 3. Shell startup files (~/.bashrc, ~/.bash_profile)
+for dotfile in .bashrc .bash_profile; do
+    if [[ -f "$HOME/$dotfile" ]]; then
+        cp -a "$HOME/$dotfile" "$DOTFILES_DIR/home/$dotfile"
+    fi
+done
+
+# 4. Readable system /etc custom configs
+copy_etc_file() {
+    local src="$1"
+    if [[ -f "$src" && -r "$src" ]]; then
+        local rel="${src#/etc/}"
+        mkdir -p "$DOTFILES_DIR/etc/$(dirname "$rel")"
+        cp -p "$src" "$DOTFILES_DIR/etc/$rel"
+    fi
+}
+
+copy_etc_glob() {
+    local pattern="$1"
+    local old_nullglob
+    old_nullglob=$(shopt -p nullglob || true)
+    shopt -s nullglob
+    # shellcheck disable=SC2206
+    local matches=( $pattern )
+    eval "$old_nullglob"
+    local f
+    for f in "${matches[@]}"; do
+        copy_etc_file "$f"
+    done
+}
+
+rm -rf "$DOTFILES_DIR/etc"
+mkdir -p "$DOTFILES_DIR/etc"
+
+copy_etc_file "/etc/mkinitcpio.conf"
+copy_etc_glob "/etc/mkinitcpio.d/*.preset"
+copy_etc_file "/etc/kernel/cmdline"
+copy_etc_glob "/etc/modprobe.d/*"
+copy_etc_glob "/etc/sysctl.d/*"
+copy_etc_glob "/etc/udev/rules.d/*"
+copy_etc_file "/etc/systemd/zram-generator.conf"
+copy_etc_glob "/etc/systemd/system.conf.d/*"
+copy_etc_file "/etc/nftables.conf"
+copy_etc_file "/etc/pacman.conf"
+copy_etc_file "/etc/xdg/reflector/reflector.conf"
+copy_etc_file "/etc/hosts"
+
+# 5. Explicitly installed package manifests (official repos & AUR/foreign)
+if command -v pacman >/dev/null 2>&1; then
+    pacman -Qqen | LC_ALL=C sort > "$DOTFILES_DIR/packages-repo.txt"
+    pacman -Qqem | LC_ALL=C sort > "$DOTFILES_DIR/packages-aur.txt"
+fi
+
+echo "[ok] Dotfiles synced to $DOTFILES_DIR"
+
+if [[ -d "$DOTFILES_DIR/.git" ]]; then
+    if [[ "$AUTO_COMMIT" -eq 1 ]]; then
+        git -C "$DOTFILES_DIR" add -A
+        if ! git -C "$DOTFILES_DIR" diff --cached --quiet; then
+            git -C "$DOTFILES_DIR" commit -m "Sync dotfiles snapshot ($(date +%Y-%m-%d))"
+        else
+            echo "[ok] No changes to commit."
+        fi
+    else
+        git -C "$DOTFILES_DIR" status --short
+    fi
+fi

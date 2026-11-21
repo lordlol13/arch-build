@@ -1,0 +1,110 @@
+#!/bin/bash
+# Lightweight notify-send implementation talking directly to org.freedesktop.Notifications via busctl
+
+APP_NAME="System"
+REPLACE_ID=0
+ICON=""
+TIMEOUT=-1
+URGENCY=1
+SUMMARY=""
+BODY=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -a|--app-name)
+            APP_NAME="$2"
+            shift 2
+            ;;
+        --app-name=*)
+            APP_NAME="${1#*=}"
+            shift
+            ;;
+        -i|--icon)
+            ICON="$2"
+            shift 2
+            ;;
+        --icon=*)
+            ICON="${1#*=}"
+            shift
+            ;;
+        -t|--expire-time)
+            TIMEOUT="$2"
+            shift 2
+            ;;
+        --expire-time=*)
+            TIMEOUT="${1#*=}"
+            shift
+            ;;
+        -r|--replace-id)
+            REPLACE_ID="$2"
+            shift 2
+            ;;
+        --replace-id=*)
+            REPLACE_ID="${1#*=}"
+            shift
+            ;;
+        -u|--urgency)
+            case "$2" in
+                low) URGENCY=0 ;;
+                critical) URGENCY=2 ;;
+                *) URGENCY=1 ;;
+            esac
+            shift 2
+            ;;
+        --urgency=*)
+            case "${1#*=}" in
+                low) URGENCY=0 ;;
+                critical) URGENCY=2 ;;
+                *) URGENCY=1 ;;
+            esac
+            shift
+            ;;
+        -c|--category|-h|--hint)
+            shift 2
+            ;;
+        --category=*|--hint=*)
+            shift
+            ;;
+        -e|--transient|-p|--print-id|-w|--wait)
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            if [ -z "$SUMMARY" ]; then
+                SUMMARY="$1"
+            elif [ -z "$BODY" ]; then
+                BODY="$1"
+            else
+                BODY="$BODY $1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+while [ $# -gt 0 ]; do
+    if [ -z "$SUMMARY" ]; then
+        SUMMARY="$1"
+    elif [ -z "$BODY" ]; then
+        BODY="$1"
+    else
+        BODY="$BODY $1"
+    fi
+    shift
+done
+
+[ -n "$SUMMARY" ] || exit 0
+
+busctl --user -q call \
+    org.freedesktop.Notifications \
+    /org/freedesktop/Notifications \
+    org.freedesktop.Notifications \
+    Notify "susssasa{sv}i" \
+    "$APP_NAME" "$REPLACE_ID" "$ICON" "$SUMMARY" "$BODY" \
+    0 1 "urgency" y "$URGENCY" "$TIMEOUT" 2>/dev/null || true

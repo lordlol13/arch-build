@@ -1,0 +1,3 @@
+helium-browser-bin
+mpvpaper
+yay

@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Arch Linux System Overhaul Script
+# Target: Acer Nitro NL16-71G (i5-13420H + NVIDIA RTX 4050 Mobile, 16GB RAM +
+#         7.7GiB ZRAM, ext4 root on /dev/nvme0n1p6, 1GiB ESP /boot on
+#         /dev/nvme0n1p5, dual-boot with Windows via GRUB 2.16 -> 15_uki -> UKI)
+#
+# Idempotent: Safe to re-run. Backups of modified /etc files are stored under
+#             /var/backups/arch-overhaul-<timestamp>/ before changes are written.
+# Ordering:   Live kernel-module operations (NVIDIA udev, nftables, BBR/fq
+#             sysctl, hosts, TTY1 autologin, systemd-oomd) run BEFORE
+#             `pacman -Syu` so they still have /lib/modules/$(uname -r) even if
+#             `pacman -Syu` upgrades the `linux` kernel package.
+# Usage:      sudo /home/aloha/.local/bin/apply-arch-overhaul.sh
+# ==============================================================================
+
+set -euo pipefail
+
+# --- Logging helpers ----------------------------------------------------------
+info() { printf '\n\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[ERR ]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# --- Preflight checks ---------------------------------------------------------
+if [[ ${EUID} -ne 0 ]]; then
+  die "This script must be run as root. Run: sudo $0"
+fi
+
+if ! mountpoint -q /boot; then
+  die "/boot is not mounted. Mount the ESP (/dev/nvme0n1p5) at /boot before proceeding."
+fi
+
+BACKUP_DIR="/var/backups/arch-overhaul-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "${BACKUP_DIR}"
+info "Backing up modified system configs to ${BACKUP_DIR}"
+
+backup_file() {
+  local src="$1"
+  if [[ -f "${src}" ]]; then
+    local dest="${BACKUP_DIR}${src}"
+    mkdir -p "$(dirname "${dest}")"
+    cp -a "${src}" "${dest}"
+  fi
+}
+
+RUNNING_MODULES_EXIST=true
+if [[ ! -d "/lib/modules/$(uname -r)" ]]; then
+  RUNNING_MODULES_EXIST=false
+  warn "/lib/modules/$(uname -r) is missing (kernel was upgraded without reboot). Configs will be written and enabled, but live module loading requires a reboot."
+fi
+
+# ==============================================================================
+# 1. Fix NVIDIA RTX 4050 D3cold Runtime PM & Power Services
+# ==============================================================================
+info "1/4: Configuring NVIDIA RTX 4050 D3cold runtime PM udev rules and services..."
+
+# /etc/modprobe.d/nvidia.conf already sets:
+#   NVreg_EnableS0ixPowerManagement=1
+#   NVreg_PreserveVideoMemoryAllocations=1
+#   NVreg_DynamicPowerManagement=0x02
+# Add udev rule so 0000:01:00.0 (VGA) and sibling NVIDIA PCI functions switch
+# power/control from "on" to "auto" both at boot (add/bind) and live (change).
+backup_file /etc/udev/rules.d/80-nvidia-pm.rules
+cat <<'EOF' > /etc/udev/rules.d/80-nvidia-pm.rules
+# Enable runtime PM (D3cold) for NVIDIA PCI devices (vendor 0x10de)
+# VGA (0x030000), 3D (0x030200), Audio (0x040300), USB xHCI (0x0c0330), USB-C UCSI (0x0c8000)
+ACTION=="add|change|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|change|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|change|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|change|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c0330", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|change|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0c8000", TEST=="power/control", ATTR{power/control}="auto"
+
+# Restore power/control to "on" when NVIDIA GPU driver unbinds
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="on"
+EOF
+chmod 0644 /etc/udev/rules.d/80-nvidia-pm.rules
+
+udevadm control --reload-rules
+udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x10de
+udevadm settle
+ok "Reloaded udev rules and triggered NVIDIA PCI runtime PM."
+
+# Disable nvidia-hibernate.service (ZRAM-only swap cannot hibernate); keep suspend/resume
+systemctl disable nvidia-hibernate.service
+systemctl enable nvidia-suspend.service nvidia-resume.service
+ok "Disabled nvidia-hibernate.service; kept nvidia-suspend/resume enabled."
+
+# ==============================================================================
+# 2. Security, Firewall, Sysctl, Hosts, Autologin & OOMD Hardening
+#    (Applied BEFORE pacman -Syu so nf_tables, sch_fq, tcp_bbr load live!)
+# ==============================================================================
+info "2/4: Hardening nftables, sysctl, /etc/hosts, TTY1 autologin, and systemd-oomd..."
+
+# Harden /etc/nftables.conf (drop inbound SSH since sshd.service is disabled)
+backup_file /etc/nftables.conf
+NFT_TMP="$(mktemp)"
+trap 'rm -f "${NFT_TMP:-}" "${CMDLINE_TMP:-}"' EXIT
+cat <<'EOF' > "${NFT_TMP}"
+#!/usr/bin/nft -f
+# vim:set ts=2 sw=2 et:
+
+# IPv4/IPv6 Simple & Safe firewall ruleset (workstation/laptop, no inbound SSH).
+destroy table inet filter
+table inet filter {
+  chain input {
+    type filter hook input priority filter
+    policy drop
+
+    ct state invalid drop comment "early drop of invalid connections"
+    ct state {established, related} accept comment "allow tracked connections"
+    iif lo accept comment "allow from loopback"
+    meta l4proto { icmp, icmpv6 } accept comment "allow icmp"
+    pkttype host limit rate 5/second counter reject with icmpx type admin-prohibited
+    counter
+  }
+  chain forward {
+    type filter hook forward priority filter
+    policy drop
+  }
+}
+EOF
+if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  nft -c -f "${NFT_TMP}" || die "nftables syntax check failed!"
+fi
+install -m 0644 "${NFT_TMP}" /etc/nftables.conf
+rm -f "${NFT_TMP}"
+systemctl enable nftables.service
+if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  systemctl start nftables.service
+  ok "Validated, installed, and activated /etc/nftables.conf."
+else
+  warn "Installed and enabled nftables.service; will activate on next boot."
+fi
+
+# Ensure sch_fq and tcp_bbr modules load at early boot before systemd-sysctl
+mkdir -p /etc/modules-load.d
+cat <<'EOF' > /etc/modules-load.d/net-bbr.conf
+sch_fq
+tcp_bbr
+EOF
+chmod 0644 /etc/modules-load.d/net-bbr.conf
+if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  modprobe sch_fq
+  modprobe tcp_bbr
+fi
+
+# Update /etc/sysctl.d/99-laptop-optimize.conf (preserving existing ZRAM & NMI settings)
+backup_file /etc/sysctl.d/99-laptop-optimize.conf
+cat <<'EOF' > /etc/sysctl.d/99-laptop-optimize.conf
+# ZRAM & memory responsiveness optimizations
+vm.swappiness = 180
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 125
+vm.page-cluster = 0
+vm.dirty_ratio = 15
+vm.dirty_background_ratio = 5
+
+# Disable NMI watchdog for deeper CPU package C-states during s2idle
+kernel.nmi_watchdog = 0
+
+# Kernel & network hardening + BBR congestion control
+kernel.kptr_restrict = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+chmod 0644 /etc/sysctl.d/99-laptop-optimize.conf
+if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  sysctl --system >/dev/null
+  ok "Applied /etc/sysctl.d/99-laptop-optimize.conf (including BBR & rp_filter)."
+else
+  sysctl --system >/dev/null || warn "Some sysctl keys (e.g., BBR/fq) require reboot to load modules."
+fi
+
+# Fix /etc/hosts to map local hostname 'muzaffar'
+backup_file /etc/hosts
+if ! grep -qE '^127\.0\.1\.1[[:space:]]+muzaffar([[:space:]]|$)' /etc/hosts; then
+  printf '127.0.1.1        muzaffar\n' >> /etc/hosts
+fi
+ok "Ensured '127.0.1.1 muzaffar' exists in /etc/hosts."
+
+# Disable passwordless TTY1 autologin so password is required before Hyprland starts
+AUTOLOGIN_CONF="/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+if [[ -f "${AUTOLOGIN_CONF}" ]]; then
+  backup_file "${AUTOLOGIN_CONF}"
+  rm -f "${AUTOLOGIN_CONF}"
+  rmdir --ignore-fail-on-non-empty /etc/systemd/system/getty@tty1.service.d 2>/dev/null || true
+fi
+systemctl daemon-reload
+ok "Removed TTY1 autologin drop-in and reloaded systemd."
+
+# Enable systemd-oomd.service (PSI verified present; Arch defaults do not force
+# ManagedOOMSwap=kill on slices, making default oomd safe alongside ZRAM)
+if [[ -e /proc/pressure/memory ]]; then
+  systemctl enable --now systemd-oomd.service
+  ok "Enabled and started systemd-oomd.service."
+else
+  warn "/proc/pressure/memory not found; skipping systemd-oomd.service."
+fi
+
+# ==============================================================================
+# 3. Fix Active Partial Upgrade & Package Hygiene
+# ==============================================================================
+info "3/4: Resolving partial upgrade (mesa/vulkan-intel) and installing packages..."
+
+# Full upgrade first using current working mirrors to fix mesa vs vulkan-intel mismatch
+pacman -Syu --noconfirm
+
+# Install package hygiene tools, JSON helper, and fallback LTS kernel + headers for DKMS
+pacman -S --needed --noconfirm \
+  pacman-contrib \
+  jq \
+  linux-lts \
+  linux-lts-headers
+
+ok "System upgraded and packages installed."
+
+# Enable periodic pacman cache pruning (keeps 3 versions instead of wiping cache)
+systemctl enable --now paccache.timer
+ok "Enabled paccache.timer."
+
+# Tune /etc/makepkg.conf for parallel builds using all CPU threads
+backup_file /etc/makepkg.conf
+if grep -qE '^#?MAKEFLAGS=' /etc/makepkg.conf; then
+  sed -i 's|^#\?MAKEFLAGS=.*|MAKEFLAGS="-j$(nproc)"|' /etc/makepkg.conf
+else
+  printf '\nMAKEFLAGS="-j$(nproc)"\n' >> /etc/makepkg.conf
+fi
+ok "Configured MAKEFLAGS=\"-j\$(nproc)\" in /etc/makepkg.conf."
+
+# Configure reflector and enable weekly mirror refresh timer
+backup_file /etc/xdg/reflector/reflector.conf
+mkdir -p /etc/xdg/reflector
+cat <<'EOF' > /etc/xdg/reflector/reflector.conf
+# Reflector configuration file for the systemd service.
+# See "reflector --help" for details.
+
+--save /etc/pacman.d/mirrorlist
+--protocol https
+--latest 10
+--sort rate
+EOF
+chmod 0644 /etc/xdg/reflector/reflector.conf
+systemctl enable --now reflector.timer
+ok "Configured /etc/xdg/reflector/reflector.conf and enabled reflector.timer."
+
+# ==============================================================================
+# 4. Reconcile GRUB + UKI Boot & Enable Fallback + LTS UKIs
+# ==============================================================================
+info "4/4: Updating UKI kernel cmdline and enabling default+fallback UKIs for linux & linux-lts..."
+
+# Boot chain audit findings (DO NOT uninstall grub!):
+# - UEFI Boot0000 boots ESP /dev/nvme0n1p5 (/boot) -> GRUB 2.16.
+# - /etc/grub.d/10_linux is non-executable; /etc/grub.d/15_uki runs GRUB's
+#   dynamic `uki` command, which auto-discovers all /boot/EFI/Linux/*.efi UKIs
+#   and boots systemd-stub with /etc/kernel/cmdline embedded in each UKI.
+# - Because GRUB boots UKIs, /etc/default/grub GRUB_CMDLINE_LINUX_DEFAULT was
+#   never applied; putting those Acer Nitro flags into /etc/kernel/cmdline
+#   activates them cleanly across all UKIs without touching the GRUB binary.
+
+EXPECTED_ROOT="root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d"
+if [[ ! -f /etc/kernel/cmdline ]] || ! grep -q "${EXPECTED_ROOT}" /etc/kernel/cmdline; then
+  die "Safety abort: /etc/kernel/cmdline does not contain expected ${EXPECTED_ROOT}. Refusing to overwrite."
+fi
+
+backup_file /etc/kernel/cmdline
+cat <<'EOF' > /etc/kernel/cmdline
+root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open i8042.reset i8042.nomux i8042.nopnp i8042.kbdreset
+EOF
+chmod 0644 /etc/kernel/cmdline
+ok "Updated /etc/kernel/cmdline with root/zswap + Acer Nitro flags."
+
+# Configure linux.preset for both default and fallback UKIs
+backup_file /etc/mkinitcpio.d/linux.preset
+cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
+# mkinitcpio preset file for the 'linux' package
+
+#ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux"
+
+PRESETS=('default' 'fallback')
+
+#default_config="/etc/mkinitcpio.conf"
+default_uki="/boot/EFI/Linux/arch-linux.efi"
+default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
+
+#fallback_config="/etc/mkinitcpio.conf"
+fallback_uki="/boot/EFI/Linux/arch-linux-fallback.efi"
+fallback_options="-S autodetect"
+EOF
+chmod 0644 /etc/mkinitcpio.d/linux.preset
+
+# Configure linux-lts.preset for UKIs in /boot/EFI/Linux/ (instead of legacy initramfs .img)
+backup_file /etc/mkinitcpio.d/linux-lts.preset
+cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
+# mkinitcpio preset file for the 'linux-lts' package
+
+#ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux-lts"
+
+PRESETS=('default' 'fallback')
+
+#default_config="/etc/mkinitcpio.conf"
+default_uki="/boot/EFI/Linux/arch-linux-lts.efi"
+default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
+
+#fallback_config="/etc/mkinitcpio.conf"
+fallback_uki="/boot/EFI/Linux/arch-linux-lts-fallback.efi"
+fallback_options="-S autodetect"
+EOF
+chmod 0644 /etc/mkinitcpio.d/linux-lts.preset
+
+# Remove unused legacy linux-lts initramfs images created by pacman's default preset to save ESP space
+rm -f /boot/initramfs-linux-lts.img /boot/initramfs-linux-lts-fallback.img
+
+# Ensure UKI output directory exists and rebuild all presets
+mkdir -p /boot/EFI/Linux
+mkinitcpio -P
+
+# Verify all 4 UKIs were built and are non-empty
+for uki in \
+  /boot/EFI/Linux/arch-linux.efi \
+  /boot/EFI/Linux/arch-linux-fallback.efi \
+  /boot/EFI/Linux/arch-linux-lts.efi \
+  /boot/EFI/Linux/arch-linux-lts-fallback.efi; do
+  [[ -s "${uki}" ]] || die "Expected UKI missing or empty: ${uki}"
+done
+ok "Built and verified all 4 UKIs in /boot/EFI/Linux/ (GRUB 15_uki will auto-detect them)."
+
+# ==============================================================================
+# 5. Post-Apply Verification Report
+# ==============================================================================
+info "Running post-apply verification checks..."
+
+echo "--- Package Versions (mesa & vulkan-intel should match) ---"
+pacman -Q mesa vulkan-intel vulkan-mesa-implicit-layers pacman-contrib jq \
+  linux linux-headers linux-lts linux-lts-headers nvidia-open-dkms grub
+
+echo "--- makepkg.conf & reflector.conf ---"
+grep -n '^MAKEFLAGS=' /etc/makepkg.conf
+cat /etc/xdg/reflector/reflector.conf
+
+echo "--- NVIDIA RTX 4050 Runtime PM (waiting 3s for D3cold transition) ---"
+sleep 3
+for dev in /sys/bus/pci/devices/0000:01:00.*; do
+  [[ -d "${dev}" ]] || continue
+  printf '%s: class=%s control=%s status=%s suspended_ms=%s\n' \
+    "$(basename "${dev}")" \
+    "$(cat "${dev}/class")" \
+    "$(cat "${dev}/power/control")" \
+    "$(cat "${dev}/power/runtime_status")" \
+    "$(cat "${dev}/power/runtime_suspended_time")"
+done
+if [[ -r /sys/class/power_supply/BAT0/power_now ]]; then
+  awk '{printf "BAT0 power_now: %.2f W\n", $1/1000000}' /sys/class/power_supply/BAT0/power_now
+fi
+
+echo "--- Boot / UKI Status ---"
+printf '/etc/kernel/cmdline: %s\n' "$(cat /etc/kernel/cmdline)"
+ls -lh /boot/EFI/Linux/
+df -h /boot
+if command -v objcopy >/dev/null 2>&1; then
+  CMDLINE_TMP="$(mktemp)"
+  if objcopy -O binary --only-section=.cmdline /boot/EFI/Linux/arch-linux.efi "${CMDLINE_TMP}" 2>/dev/null; then
+    printf 'Embedded arch-linux.efi .cmdline: %s\n' "$(tr -d '\0' < "${CMDLINE_TMP}")"
+  fi
+  rm -f "${CMDLINE_TMP}"
+fi
+
+echo "--- Active nftables Ruleset ---"
+nft list ruleset || warn "nftables ruleset will activate after reboot."
+
+echo "--- Active Sysctl Values ---"
+sysctl \
+  kernel.kptr_restrict \
+  net.ipv4.conf.all.rp_filter \
+  net.ipv4.conf.default.rp_filter \
+  net.core.default_qdisc \
+  net.ipv4.tcp_congestion_control
+
+echo "--- /etc/hosts & TTY1 Autologin ---"
+cat /etc/hosts
+if [[ -e "${AUTOLOGIN_CONF}" ]]; then
+  warn "Autologin file still exists: ${AUTOLOGIN_CONF}"
+else
+  ok "TTY1 autologin drop-in is removed."
+fi
+
+echo "--- Systemd Unit States ---"
+for unit in \
+  paccache.timer \
+  reflector.timer \
+  nvidia-hibernate.service \
+  nvidia-suspend.service \
+  nvidia-resume.service \
+  nftables.service \
+  systemd-oomd.service; do
+  printf '%-28s enabled=%-10s active=%s\n' \
+    "${unit}" \
+    "$(systemctl is-enabled "${unit}" 2>/dev/null || true)" \
+    "$(systemctl is-active "${unit}" 2>/dev/null || true)"
+done
+
+printf '\n\033[1;32m[DONE]\033[0m Arch overhaul applied successfully. Backups saved to: %s\n' "${BACKUP_DIR}"
+printf 'Reboot when convenient to boot the updated UKI (with Acer Nitro kernel flags) and upgraded Mesa/kernel stack.\n'

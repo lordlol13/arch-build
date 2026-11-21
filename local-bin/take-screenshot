@@ -1,0 +1,25 @@
+#!/bin/bash
+# Safe Screenshot Helper for Hyprland (prevents 0-byte files and clipboard wipe on slurp cancel)
+
+DIR="$HOME/Pictures/Screenshots"
+mkdir -p "$DIR"
+FILE="$DIR/screenshot_$(date +%Y%m%d_%H%M%S).png"
+MODE="${1:-region}"
+
+if [ "$MODE" = "region" ]; then
+    # Prevent overlapping slurp instances if Print is pressed repeatedly
+    pidof slurp >/dev/null 2>&1 && exit 0
+    GEOM="$(slurp 2>/dev/null)" || exit 0
+    [ -n "$GEOM" ] || exit 0
+    grim -g "$GEOM" "$FILE" || { rm -f "$FILE"; exit 1; }
+else
+    grim "$FILE" || { rm -f "$FILE"; exit 1; }
+fi
+
+if [ -s "$FILE" ]; then
+    wl-copy --type image/png < "$FILE"
+    /home/aloha/.local/bin/notify-send -a "Screenshot" -i "$FILE" "Screenshot Captured" "Saved $(basename "$FILE") & copied to clipboard"
+else
+    rm -f "$FILE"
+    exit 1
+fi

@@ -1,0 +1,98 @@
+#!/bin/bash
+# Universal Wallpaper Switcher for Hyprland (Live Video via mpvpaper + Static via hyprpaper)
+
+WALLPAPER_DIR="$HOME/Pictures/wallpaper"
+HYPRPAPER_CONF="$HOME/.config/hypr/hyprpaper.conf"
+HYPRLOCK_CONF="$HOME/.config/hypr/hyprlock.conf"
+STATE_FILE="$HOME/.cache/current_wallpaper"
+LOCK_FRAME="$HOME/.cache/hyprlock_wallpaper.png"
+IS_RESTORE=0
+
+if [ "$1" = "--list" ]; then
+    find "$WALLPAPER_DIR" -maxdepth 1 -type f \( \
+        -iname "*.mp4" -o -iname "*.mkv" -o -iname "*.webm" -o -iname "*.gif" \
+        -o -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" -o -iname "*.webp" \
+    \) | sort
+    exit 0
+fi
+
+if [ "$1" = "--restore" ]; then
+    IS_RESTORE=1
+    if [ -f "$STATE_FILE" ] && [ -f "$(cat "$STATE_FILE")" ]; then
+        TARGET="$(cat "$STATE_FILE")"
+    elif [ -f "$WALLPAPER_DIR/night-moon.jpg" ]; then
+        TARGET="$WALLPAPER_DIR/night-moon.jpg"
+    else
+        TARGET="$WALLPAPER_DIR/alone-in-rain-live-wallpaper.mp4"
+    fi
+elif [ -z "$1" ]; then
+    TARGET="$WALLPAPER_DIR/alone-in-rain-live-wallpaper.mp4"
+elif [ -f "$1" ]; then
+    TARGET="$1"
+elif [ -f "$WALLPAPER_DIR/$1" ]; then
+    TARGET="$WALLPAPER_DIR/$1"
+else
+    echo "Error: Wallpaper '$1' not found in $WALLPAPER_DIR"
+    exit 1
+fi
+
+TARGET="$(realpath "$TARGET")"
+EXT="${TARGET##*.}"
+EXT_LOWER="$(echo "$EXT" | tr '[:upper:]' '[:lower:]')"
+
+mkdir -p "$(dirname "$STATE_FILE")"
+echo "$TARGET" > "$STATE_FILE"
+
+# Stop any running wallpaper daemons cleanly (matches both mpvpaper and mpvpaper-holder)
+pkill -9 mpvpaper 2>/dev/null
+pkill -x hyprpaper 2>/dev/null
+
+# Pin Aquamarine, EGL, Vulkan, and VAAPI to Intel iGPU so NVIDIA RTX 4050 never wakes from D3cold
+export AQ_DRM_DEVICES="/home/aloha/.config/hypr/intel-igpu"
+export __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+export VK_DRIVER_FILES="/usr/share/vulkan/icd.d/intel_icd.json"
+export LIBVA_DRIVER_NAME="iHD"
+export CUDA_VISIBLE_DEVICES="-1"
+
+case "$EXT_LOWER" in
+    mp4|mkv|webm|gif)
+        # Live wallpaper pinned to Intel iGPU VAAPI render node so Nvidia RTX 4050 stays in D3cold sleep
+        # Pass no-config vo=libmpv gpu-hwdec-interop=vaapi so libmpv never probes CUDA/NVIDIA or heavy shaders
+        mpvpaper -p -a max -o "no-config vo=libmpv gpu-hwdec-interop=vaapi no-audio loop hwdec=vaapi drm-device=/dev/dri/by-path/pci-0000:00:02.0-card vaapi-device=/dev/dri/by-path/pci-0000:00:02.0-render profile=fast" '*' "$TARGET" >/dev/null 2>&1 & disown
+        # Extract a preview frame for hyprlock so the lock screen matches the live wallpaper
+        if command -v ffmpeg >/dev/null 2>&1 && [ -f "$HYPRLOCK_CONF" ]; then
+            (
+                ffmpeg -y -loglevel error -ss 00:00:01 -i "$TARGET" -frames:v 1 "$LOCK_FRAME" >/dev/null 2>&1 && \
+                [ -s "$LOCK_FRAME" ] && \
+                sed -i "s|^[[:space:]]*path = .*|    path = $LOCK_FRAME|" "$HYPRLOCK_CONF"
+            ) & disown
+        fi
+        if [ "$IS_RESTORE" -eq 0 ]; then
+            /home/aloha/.local/bin/notify-send -a "Wallpaper" "Live Wallpaper Active" "$(basename "$TARGET") (Intel VAAPI)"
+        fi
+        echo "Live wallpaper set to: $(basename "$TARGET")"
+        ;;
+    jpg|jpeg|png|webp)
+        cat > "$HYPRPAPER_CONF" << EOF
+splash = false
+
+wallpaper {
+    monitor =
+    path = $TARGET
+    fit_mode = cover
+}
+EOF
+        if [ -f "$HYPRLOCK_CONF" ]; then
+            sed -i "s|^[[:space:]]*path = .*|    path = $TARGET|" "$HYPRLOCK_CONF"
+        fi
+        hyprpaper >/dev/null 2>&1 & disown
+        if [ "$IS_RESTORE" -eq 0 ]; then
+            /home/aloha/.local/bin/notify-send -a "Wallpaper" -i "$TARGET" "Wallpaper Active" "$(basename "$TARGET")"
+        fi
+        echo "Static wallpaper set to: $(basename "$TARGET")"
+        ;;
+    *)
+        echo "Unsupported wallpaper format: .$EXT_LOWER"
+        exit 1
+        ;;
+esac

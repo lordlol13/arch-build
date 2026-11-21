@@ -1,0 +1,36 @@
+# Yazi Keymaps - Quick Bookmarks
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "h" ]
+run  = "cd ~"
+desc = "Go to Home (~)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "c" ]
+run  = "cd ~/.config"
+desc = "Go to Configs (~/.config)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "n" ]
+run  = "cd ~/Notes"
+desc = "Go to Obsidian Notes (~/Notes)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "p" ]
+run  = "cd ~/project_sc21"
+desc = "Go to School 21 Projects (~/project_sc21)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "d" ]
+run  = "cd ~/Downloads"
+desc = "Go to Downloads (~/Downloads)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "w" ]
+run  = "cd ~/Pictures/wallpaper"
+desc = "Go to Wallpapers (~/Pictures/wallpaper)"
+
+[[mgr.prepend_keymap]]
+on   = [ "g", "s" ]
+run  = "cd ~/Pictures/Screenshots"
+desc = "Go to Screenshots (~/Pictures/Screenshots)"
