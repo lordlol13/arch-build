@@ -282,26 +282,7 @@ if [[ -d /etc/bluetooth ]]; then
   chmod 0755 /etc/bluetooth
 fi
 
-# Configure linux.preset & linux-lts.preset for single clean default UKIs (avoids duplicate entries in GRUB 15_uki)
-backup_file /etc/mkinitcpio.d/linux.preset
-cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
-# mkinitcpio preset file for the 'linux' package
-
-#ALL_config="/etc/mkinitcpio.conf"
-ALL_kver="/boot/vmlinuz-linux"
-
-PRESETS=('default')
-
-#default_config="/etc/mkinitcpio.conf"
-default_uki="/boot/EFI/Linux/arch-linux.efi"
-default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
-
-#fallback_config="/etc/mkinitcpio.conf"
-fallback_uki="/boot/EFI/Linux/arch-linux-fallback.efi"
-fallback_options="-S autodetect"
-EOF
-chmod 0644 /etc/mkinitcpio.d/linux.preset
-
+# Configure linux-lts.preset for a single clean default UKI (avoids duplicate entries in GRUB 15_uki)
 backup_file /etc/mkinitcpio.d/linux-lts.preset
 cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
 # mkinitcpio preset file for the 'linux-lts' package
@@ -323,13 +304,10 @@ chmod 0644 /etc/mkinitcpio.d/linux-lts.preset
 
 mkdir -p /boot/EFI/Linux
 rm -f /boot/initramfs-linux-lts.img /boot/initramfs-linux-lts-fallback.img \
-      /boot/EFI/Linux/arch-linux-lts-fallback.efi /boot/EFI/Linux/arch-linux-fallback.efi
-if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
-  if [[ -f /boot/vmlinuz-linux-lts ]]; then
-    mkinitcpio -p linux-lts
-  fi
-  mkinitcpio -p linux
-  ok "Rebuilt clean UKIs and removed unused fallback images."
+      /boot/EFI/Linux/arch-linux-lts-fallback.efi /boot/EFI/Linux/arch-linux.efi /boot/EFI/Linux/arch-linux-fallback.efi
+if [[ "${RUNNING_MODULES_EXIST}" == true ]] && [[ -f /boot/vmlinuz-linux-lts ]]; then
+  mkinitcpio -p linux-lts
+  ok "Rebuilt clean arch-linux-lts.efi UKI and removed unused fallback images."
 fi
 
 # ==============================================================================
@@ -387,8 +365,8 @@ systemctl enable --now reflector.timer
 ok "Configured /etc/xdg/reflector/reflector.conf and enabled reflector.timer."
 
 # Verify single clean UKI exists and is non-empty
-[[ -s /boot/EFI/Linux/arch-linux.efi ]] || die "Expected UKI missing or empty: /boot/EFI/Linux/arch-linux.efi"
-ok "Verified single clean /boot/EFI/Linux/arch-linux.efi (GRUB 15_uki will show only 1 Arch Linux entry)."
+[[ -s /boot/EFI/Linux/arch-linux-lts.efi ]] || die "Expected UKI missing or empty: /boot/EFI/Linux/arch-linux-lts.efi"
+ok "Verified single clean /boot/EFI/Linux/arch-linux-lts.efi (GRUB 15_uki will show only 1 Arch Linux entry)."
 
 # ==============================================================================
 # 5. Post-Apply Verification Report
@@ -397,7 +375,7 @@ info "Running post-apply verification checks..."
 
 echo "--- Package Versions (mesa & vulkan-intel should match) ---"
 pacman -Q mesa vulkan-intel vulkan-mesa-implicit-layers pacman-contrib jq \
-  linux linux-headers nvidia-open-dkms grub
+  linux-lts linux-lts-headers nvidia-open-dkms grub
 
 echo "--- makepkg.conf & reflector.conf ---"
 grep -n '^MAKEFLAGS=' /etc/makepkg.conf
@@ -424,8 +402,8 @@ ls -lh /boot/EFI/Linux/
 df -h /boot
 if command -v objcopy >/dev/null 2>&1; then
   CMDLINE_TMP="$(mktemp)"
-  if objcopy -O binary --only-section=.cmdline /boot/EFI/Linux/arch-linux.efi "${CMDLINE_TMP}" 2>/dev/null; then
-    printf 'Embedded arch-linux.efi .cmdline: %s\n' "$(tr -d '\0' < "${CMDLINE_TMP}")"
+  if objcopy -O binary --only-section=.cmdline /boot/EFI/Linux/arch-linux-lts.efi "${CMDLINE_TMP}" 2>/dev/null; then
+    printf 'Embedded arch-linux-lts.efi .cmdline: %s\n' "$(tr -d '\0' < "${CMDLINE_TMP}")"
   fi
   rm -f "${CMDLINE_TMP}"
 fi
