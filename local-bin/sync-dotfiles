@@ -92,6 +92,7 @@ CUSTOM_SCRIPTS=(
     take-screenshot
     apply-arch-overhaul.sh
     sync-dotfiles
+    hypr-session-recover
 )
 
 for script in "${CUSTOM_SCRIPTS[@]}"; do
@@ -139,9 +140,15 @@ copy_etc_glob "/etc/mkinitcpio.d/*.preset"
 copy_etc_file "/etc/kernel/cmdline"
 copy_etc_glob "/etc/modprobe.d/*"
 copy_etc_glob "/etc/sysctl.d/*"
+copy_etc_glob "/etc/tmpfiles.d/*"
+copy_etc_glob "/etc/modules-load.d/*"
 copy_etc_glob "/etc/udev/rules.d/*"
 copy_etc_file "/etc/systemd/zram-generator.conf"
 copy_etc_glob "/etc/systemd/system.conf.d/*"
+copy_etc_glob "/etc/systemd/sleep.conf.d/*"
+copy_etc_file "/etc/systemd/system/acer-nitro-resume.service"
+copy_etc_file "/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+copy_etc_file "/etc/default/grub"
 copy_etc_file "/etc/nftables.conf"
 copy_etc_file "/etc/pacman.conf"
 copy_etc_file "/etc/xdg/reflector/reflector.conf"

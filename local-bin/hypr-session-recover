@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Serialized, debounced post-sleep / post-DPMS session recovery for Hyprland + hyprlock.
+# Prevents race conditions when both hypridle's after_sleep_cmd and DPMS on-resume fire together.
+
+set -u
+
+MODE="${1:-sleep}"
+LOCK_FILE="/tmp/hypr-session-recover.lock"
+STAMP_FILE="/tmp/hypr-session-recover.last"
+
+# Ensure HYPRLAND_INSTANCE_SIGNATURE is set if invoked from a minimal environment
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && [ -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" ]; then
+    HYPRLAND_INSTANCE_SIGNATURE="$(ls -1 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -n1)"
+    export HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+# Debounce duplicate triggers within 2 seconds (e.g. after_sleep_cmd + 330s on-resume)
+NOW="$(date +%s)"
+if [ -f "$STAMP_FILE" ]; then
+    LAST="$(cat "$STAMP_FILE" 2>/dev/null || echo 0)"
+    if [ $((NOW - LAST)) -lt 2 ]; then
+        exit 0
+    fi
+fi
+printf '%s\n' "$NOW" > "$STAMP_FILE"
+
+# Reset keyboard layout to US (index 0) so password entry is never stuck on RU
+hyprctl switchxkblayout all 0 >/dev/null 2>&1 || true
+
+# Force a real DPMS state transition on sleep resume so CMonitor::setDPMS(true) never early-returns
+if [ "$MODE" = "sleep" ]; then
+    hyprctl dispatch 'hl.dsp.dpms({action = "off"})' >/dev/null 2>&1 || true
+    sleep 0.2
+fi
+hyprctl dispatch 'hl.dsp.dpms({action = "on"})' >/dev/null 2>&1 || true
+
+# Restore backlight brightness if dimmed or left below 10%
+if [ -f /tmp/hypr_dimmed ]; then
+    rm -f /tmp/hypr_dimmed
+    brightnessctl -r >/dev/null 2>&1 || true
+fi
+CUR_BRIGHT="$(brightnessctl get 2>/dev/null || echo 9999)"
+if [ "$CUR_BRIGHT" -lt 1920 ] 2>/dev/null; then
+    brightnessctl set 50% >/dev/null 2>&1 || true
+fi
+
+# Respawn hyprlock cleanly (requires misc:allow_session_lock_restore = true) so it gets a fresh
+# CSessionLockSurface, EGLSurface, keyboard focus, and m_pFrameCallback = nullptr.
+if pidof hyprlock >/dev/null 2>&1; then
+    pkill -x hyprlock 2>/dev/null || true
+    for _ in $(seq 1 40); do
+        pidof hyprlock >/dev/null 2>&1 || break
+        sleep 0.05
+    done
+    # Force-kill only if it ignored SIGTERM
+    if pidof hyprlock >/dev/null 2>&1; then
+        pkill -9 -x hyprlock 2>/dev/null || true
+        sleep 0.1
+    fi
+    hyprctl dispatch 'hl.dsp.exec_cmd("hyprlock")' >/dev/null 2>&1 || true
+else
+    # Session is unlocked; ensure live wallpaper is not left paused
+    pkill -CONT mpvpaper 2>/dev/null || true
+fi

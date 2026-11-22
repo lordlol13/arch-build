@@ -59,7 +59,7 @@ info "1/4: Configuring NVIDIA RTX 4050 D3cold runtime PM udev rules and services
 # plus NVreg_GpuInitOnProbe=1 (required on NVIDIA 620+ where GpuInitOnProbe=2 defers GSP init and leaves GPU in D0).
 backup_file /etc/modprobe.d/nvidia.conf
 cat <<'EOF' > /etc/modprobe.d/nvidia.conf
-options nvidia_drm modeset=1 fbdev=1
+options nvidia_drm modeset=1 fbdev=0
 options nvidia NVreg_EnableS0ixPowerManagement=1 NVreg_PreserveVideoMemoryAllocations=1 NVreg_DynamicPowerManagement=0x02 NVreg_GpuInitOnProbe=1
 EOF
 chmod 0644 /etc/modprobe.d/nvidia.conf
@@ -82,8 +82,9 @@ ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0302
 EOF
 chmod 0644 /etc/udev/rules.d/80-nvidia-pm.rules
 
-# Embed 80-nvidia-pm.rules into initramfs FILES so early KMS nvidia probe already has power/control=auto
+# Embed i915 in MODULES and 80-nvidia-pm.rules in initramfs FILES so early KMS uses i915 cleanly
 backup_file /etc/mkinitcpio.conf
+sed -i -E 's|^MODULES=\(.*\)|MODULES=(i915)|' /etc/mkinitcpio.conf
 sed -i 's|^FILES=()|FILES=(/etc/udev/rules.d/80-nvidia-pm.rules)|' /etc/mkinitcpio.conf
 
 udevadm control --reload-rules
@@ -262,7 +263,26 @@ EOF
 chmod 0644 /etc/kernel/cmdline
 ok "Updated /etc/kernel/cmdline with root/zswap + button.lid_init_state=open."
 
-# Configure linux.preset for single clean default UKI (avoids duplicate "Arch Linux" entries in GRUB 15_uki)
+# Disable hibernate/hybrid-sleep/suspend-then-hibernate on ZRAM-only swap
+mkdir -p /etc/systemd/sleep.conf.d
+cat <<'EOF' > /etc/systemd/sleep.conf.d/10-zram-no-hibernate.conf
+[Sleep]
+AllowHibernation=no
+AllowHybridSleep=no
+AllowSuspendThenHibernate=no
+EOF
+chmod 0644 /etc/systemd/sleep.conf.d/10-zram-no-hibernate.conf
+
+# Sanitize /etc/default/grub (remove stale i8042.* flags) and fix /etc/bluetooth mode
+if [[ -f /etc/default/grub ]]; then
+  backup_file /etc/default/grub
+  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet button.lid_init_state=open"|' /etc/default/grub
+fi
+if [[ -d /etc/bluetooth ]]; then
+  chmod 0755 /etc/bluetooth
+fi
+
+# Configure linux.preset & linux-lts.preset for single clean default UKIs (avoids duplicate entries in GRUB 15_uki)
 backup_file /etc/mkinitcpio.d/linux.preset
 cat <<'EOF' > /etc/mkinitcpio.d/linux.preset
 # mkinitcpio preset file for the 'linux' package
@@ -282,17 +302,40 @@ fallback_options="-S autodetect"
 EOF
 chmod 0644 /etc/mkinitcpio.d/linux.preset
 
+backup_file /etc/mkinitcpio.d/linux-lts.preset
+cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
+# mkinitcpio preset file for the 'linux-lts' package
+
+#ALL_config="/etc/mkinitcpio.conf"
+ALL_kver="/boot/vmlinuz-linux-lts"
+
+PRESETS=('default')
+
+#default_config="/etc/mkinitcpio.conf"
+default_uki="/boot/EFI/Linux/arch-linux-lts.efi"
+default_options="--splash /usr/share/systemd/bootctl/splash-arch.bmp"
+
+#fallback_config="/etc/mkinitcpio.conf"
+fallback_uki="/boot/EFI/Linux/arch-linux-lts-fallback.efi"
+fallback_options="-S autodetect"
+EOF
+chmod 0644 /etc/mkinitcpio.d/linux-lts.preset
+
 mkdir -p /boot/EFI/Linux
-rm -f /boot/EFI/Linux/arch-linux-fallback.efi
+rm -f /boot/initramfs-linux-lts.img /boot/initramfs-linux-lts-fallback.img \
+      /boot/EFI/Linux/arch-linux-lts-fallback.efi /boot/EFI/Linux/arch-linux-fallback.efi
 if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
+  if [[ -f /boot/vmlinuz-linux-lts ]]; then
+    mkinitcpio -p linux-lts
+  fi
   mkinitcpio -p linux
-  ok "Rebuilt single clean arch-linux.efi UKI and removed duplicate arch-linux-fallback.efi."
+  ok "Rebuilt clean UKIs and removed unused fallback images."
 fi
 
 # ==============================================================================
 # 4. Fix Active Partial Upgrade & Package Hygiene
 # ==============================================================================
-info "4/4: Ensuring system upgrade and installing package hygiene tools (pacman-contrib, jq)..."
+info "4/4: Ensuring system packages and hygiene tools are installed..."
 
 # Remove stale pacman db.lck if no pacman process is running
 if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
@@ -300,12 +343,19 @@ if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
   rm -f /var/lib/pacman/db.lck
 fi
 
-# Install package hygiene tools and JSON helper (fast <500 KiB download; system already upgraded via -Syu)
 pacman -S --needed --noconfirm \
+  linux-lts \
+  linux-lts-headers \
+  wireless-regdb \
+  thermald \
+  python-gobject \
   pacman-contrib \
   jq
 
-ok "Packages pacman-contrib and jq installed."
+ok "Stabilization packages and tools installed."
+
+systemctl enable --now thermald.service
+systemctl enable NetworkManager-dispatcher.service
 
 # Enable periodic pacman cache pruning (keeps 3 versions instead of wiping cache)
 systemctl enable --now paccache.timer

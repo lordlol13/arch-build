@@ -33,6 +33,8 @@ kitty
 linux
 linux-firmware
 linux-headers
+linux-lts
+linux-lts-headers
 man-db
 man-pages
 mkinitcpio
@@ -54,6 +56,7 @@ pipewire-pulse
 playerctl
 power-profiles-daemon
 python
+python-gobject
 python-pip
 quickshell
 reflector
@@ -62,10 +65,12 @@ rtkit
 slurp
 sof-firmware
 sudo
+thermald
 ttf-jetbrains-mono-nerd
 unzip
 upower
 vulkan-intel
+wireless-regdb
 wiremix
 wireplumber
 wl-clipboard

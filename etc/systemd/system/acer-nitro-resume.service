@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore Acer Nitro NL16-71G ACPI lid state, keyboard wake, and I2C touchpad power after suspend
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sh -c 'echo open > /sys/module/button/parameters/lid_init_state 2>/dev/null || true; echo on > /sys/bus/pci/devices/0000:00:15.0/power/control 2>/dev/null || true; echo on > /sys/bus/platform/devices/i2c_designware.2/power/control 2>/dev/null || true; echo enabled > /sys/devices/platform/i8042/serio0/power/wakeup 2>/dev/null || true'
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
