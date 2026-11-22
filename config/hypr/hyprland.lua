@@ -184,6 +184,7 @@ hl.animation({ leaf = "workspaces",    enabled = true,  speed = 1.94, bezier = "
 hl.animation({ leaf = "workspacesIn",  enabled = true,  speed = 1.21, bezier = "almostLinear", style = "fade" })
 hl.animation({ leaf = "workspacesOut", enabled = true,  speed = 1.94, bezier = "almostLinear", style = "fade" })
 hl.animation({ leaf = "zoomFactor",    enabled = true,  speed = 7,    bezier = "quick" })
+hl.animation({ leaf = "fadeDpms",      enabled = false })
 
 -- Ref https://wiki.hypr.land/Configuring/Basics/Workspace-Rules/
 -- "Smart gaps" / "No gaps when only"
@@ -230,12 +231,13 @@ hl.config({
 
 hl.config({
     misc = {
-        force_default_wallpaper  = 0,    -- Set to 0 or 1 to disable the anime mascot wallpapers
-        disable_hyprland_logo    = true, -- If true disables the random hyprland logo / anime girl background. :(
-        disable_splash_rendering = true,
-        mouse_move_enables_dpms  = true,
-        key_press_enables_dpms   = true,
-        vrr                      = 1,
+        force_default_wallpaper    = 0,    -- Set to 0 or 1 to disable the anime mascot wallpapers
+        disable_hyprland_logo      = true, -- If true disables the random hyprland logo / anime girl background. :(
+        disable_splash_rendering   = true,
+        mouse_move_enables_dpms    = true,
+        key_press_enables_dpms     = true,
+        allow_session_lock_restore = true,
+        vrr                        = 1,
     },
 
     xwayland = {
