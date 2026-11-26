@@ -101,8 +101,24 @@ ShellRoot {
             osd.triggerVolume();
         }
 
+        function volumeUp(): void {
+            osd.adjustVolume(0.05);
+        }
+
+        function volumeDown(): void {
+            osd.adjustVolume(-0.05);
+        }
+
+        function volumeMute(): void {
+            osd.toggleMute();
+        }
+
         function mic(): void {
             osd.triggerMic();
+        }
+
+        function micMute(): void {
+            osd.toggleMicMute();
         }
 
         function brightness(): void {

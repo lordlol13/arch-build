@@ -166,17 +166,89 @@ Scope {
         }
     }
 
+    function adjustVolume(delta) {
+        if (root.hasPwAudio) {
+            const audio = Pipewire.defaultAudioSink.audio;
+            audio.volume = Math.max(0.0, Math.min(1.0, Math.round((audio.volume + delta) * 20) / 20));
+            root.showVolumeOsd();
+        } else {
+            const arg = delta >= 0 ? Math.round(delta * 100) + "%+" : Math.round(-delta * 100) + "%-";
+            wpctlActionProc.command = delta >= 0
+                ? ["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", arg]
+                : ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", arg];
+            wpctlActionProc.running = true;
+        }
+    }
+
+    function toggleMute() {
+        if (root.hasPwAudio) {
+            const audio = Pipewire.defaultAudioSink.audio;
+            audio.muted = !audio.muted;
+            root.showVolumeOsd();
+        } else {
+            wpctlActionProc.command = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"];
+            wpctlActionProc.running = true;
+        }
+    }
+
+    function readBrightnessFromSysfs() {
+        sysfsCurBright.reload();
+        sysfsMaxBright.reload();
+        const cur = parseInt((sysfsCurBright.text() || "").trim());
+        const max = parseInt((sysfsMaxBright.text() || "").trim());
+        if (!isNaN(cur) && !isNaN(max) && max > 0) {
+            root.brightnessPct = Math.round((cur / max) * 100);
+            return true;
+        }
+        return false;
+    }
+
     // Screen brightness state
     property int brightnessPct: 50
 
+    FileView {
+        id: sysfsCurBright
+        path: "/sys/class/backlight/intel_backlight/brightness"
+        blockLoading: true
+        printErrors: false
+    }
+
+    FileView {
+        id: sysfsMaxBright
+        path: "/sys/class/backlight/intel_backlight/max_brightness"
+        blockLoading: true
+        printErrors: false
+    }
+
+    Process {
+        id: wpctlActionProc
+        onExited: (code, status) => {
+            if (!wpctlProc.running) wpctlProc.running = true;
+            root.showVolumeOsd();
+        }
+    }
+
+    Process {
+        id: brightStepProc
+        onExited: (code, status) => {
+            if (!root.readBrightnessFromSysfs() && !brightProc.running) {
+                brightProc.running = true;
+            }
+            root.showBrightnessOsd(root.brightnessPct);
+        }
+    }
+
     Process {
         id: brightProc
-        command: ["sh", "-c", "brightnessctl -m 2>/dev/null | awk -F, '{gsub(\"%\",\"\",$4); print $4}'"]
+        command: ["brightnessctl", "-m"]
         stdout: SplitParser {
             onRead: data => {
-                const val = parseInt(data.trim());
-                if (!isNaN(val)) {
-                    root.brightnessPct = val;
+                const parts = data.trim().split(",");
+                if (parts.length >= 4) {
+                    const val = parseInt(parts[3].replace("%", ""));
+                    if (!isNaN(val)) {
+                        root.brightnessPct = val;
+                    }
                 }
             }
         }
@@ -335,7 +407,7 @@ Scope {
     Component.onCompleted: {
         kbProc.running = true;
         nightLightCheckProc.running = true;
-        brightProc.running = true;
+        if (!root.readBrightnessFromSysfs()) brightProc.running = true;
         netProc.running = true;
         refreshBluetoothStatus();
         if (!root.hasPwAudio) wpctlProc.running = true;
@@ -466,7 +538,9 @@ Scope {
         repeat: true
         triggeredOnStart: false
         onTriggered: {
-            if (!brightProc.running) brightProc.running = true;
+            if (!root.readBrightnessFromSysfs() && !brightProc.running) {
+                brightProc.running = true;
+            }
         }
     }
 
@@ -533,7 +607,7 @@ Scope {
 
             HyprlandFocusGrab {
                 active: root.calendarOpen || root.bluetoothOpen
-                windows: [calendarPopup, btPopup, barWindow]
+                windows: [barWindow].concat(calPopupLoader.item ? [calPopupLoader.item] : []).concat(btPopupLoader.item ? [btPopupLoader.item] : [])
                 onCleared: {
                     root.calendarOpen = false;
                     root.bluetoothOpen = false;
@@ -828,10 +902,13 @@ Scope {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onWheel: wheel => {
+                                if (brightStepProc.running) return;
                                 if (wheel.angleDelta.y > 0) {
-                                    Quickshell.execDetached(["sh", "-c", "brightnessctl -e4 -n2 set 5%+ && quickshell ipc call osd brightness"]);
+                                    brightStepProc.command = ["brightnessctl", "-e4", "-n2", "set", "5%+"];
+                                    brightStepProc.running = true;
                                 } else if (wheel.angleDelta.y < 0) {
-                                    Quickshell.execDetached(["sh", "-c", "brightnessctl -e4 -n2 set 5%- && quickshell ipc call osd brightness"]);
+                                    brightStepProc.command = ["brightnessctl", "-e4", "-n2", "set", "5%-"];
+                                    brightStepProc.running = true;
                                 }
                             }
                         }
@@ -873,14 +950,14 @@ Scope {
                                 if (mouse.button === Qt.LeftButton) {
                                     Quickshell.execDetached(["kitty", "--class", "wiremix", "-e", "wiremix"]);
                                 } else if (mouse.button === Qt.RightButton) {
-                                    Quickshell.execDetached(["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && quickshell ipc call osd volume"]);
+                                    root.toggleMute();
                                 }
                             }
                             onWheel: wheel => {
                                 if (wheel.angleDelta.y > 0) {
-                                    Quickshell.execDetached(["sh", "-c", "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ && quickshell ipc call osd volume"]);
+                                    root.adjustVolume(0.05);
                                 } else if (wheel.angleDelta.y < 0) {
-                                    Quickshell.execDetached(["sh", "-c", "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && quickshell ipc call osd volume"]);
+                                    root.adjustVolume(-0.05);
                                 }
                             }
                         }
@@ -968,7 +1045,7 @@ Scope {
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: Quickshell.execDetached(["kitty", "-e", "nmtui"])
+                            onClicked: Quickshell.execDetached(["kitty", "--class", "nmtui", "-e", "nmtui"])
                         }
                     }
 
@@ -1086,837 +1163,28 @@ Scope {
                 }
             }
 
-            // Full Interactive Monthly Calendar Popup Window when clicking Clock
-            PopupWindow {
-                id: calendarPopup
-                visible: root.calendarOpen
-                anchor {
-                    window: barWindow
-                    item: clockPill
-                    edges: Edges.Bottom
-                    gravity: Edges.Bottom
-                }
-                implicitWidth: 284
-                implicitHeight: calCol.implicitHeight + 28
-                color: "transparent"
-
-                Rectangle {
-                    anchors.fill: parent
-                    radius: 14
-                    color: Theme.bgGlass
-                    border.color: Theme.pillBorderActive
-                    border.width: 1.5
-
-                    ColumnLayout {
-                        id: calCol
-                        anchors {
-                            top: parent.top
-                            left: parent.left
-                            right: parent.right
-                            margins: 14
-                        }
-                        spacing: 10
-
-                        // Month Navigation Header
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-
-                            Rectangle {
-                                Layout.preferredWidth: 26
-                                Layout.preferredHeight: 26
-                                radius: 7
-                                color: prevMouse.containsMouse ? Theme.bgAlt : "transparent"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "‹"
-                                    color: Theme.fg
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 16
-                                    font.bold: true
-                                }
-
-                                MouseArea {
-                                    id: prevMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.calMonthOffset -= 1
-                                }
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                horizontalAlignment: Text.AlignHCenter
-                                text: Qt.formatDateTime(root.calendarViewDate, "MMMM yyyy")
-                                color: Theme.blue
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 14
-                                font.bold: true
-                            }
-
-                            Rectangle {
-                                Layout.preferredWidth: 26
-                                Layout.preferredHeight: 26
-                                radius: 7
-                                color: nextMouse.containsMouse ? Theme.bgAlt : "transparent"
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "›"
-                                    color: Theme.fg
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 16
-                                    font.bold: true
-                                }
-
-                                MouseArea {
-                                    id: nextMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.calMonthOffset += 1
-                                }
-                            }
-                        }
-
-                        // Weekday Headers (Mon - Sun)
-                        GridLayout {
-                            Layout.fillWidth: true
-                            columns: 7
-                            columnSpacing: 4
-                            rowSpacing: 4
-
-                            Repeater {
-                                model: ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-                                delegate: Text {
-                                    id: weekdayText
-                                    required property string modelData
-                                    Layout.fillWidth: true
-                                    horizontalAlignment: Text.AlignHCenter
-                                    text: weekdayText.modelData
-                                    color: (weekdayText.modelData === "Sa" || weekdayText.modelData === "Su") ? Theme.purple : Theme.fgDim
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 11
-                                    font.bold: true
-                                }
-                            }
-
-                            // Day Cells
-                            Repeater {
-                                model: root.calendarDays
-                                delegate: Rectangle {
-                                    id: dayCell
-                                    required property var modelData
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 28
-                                    radius: 7
-                                    color: dayCell.modelData.isToday ? Theme.blue : "transparent"
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: dayCell.modelData.day.toString()
-                                        color: {
-                                            if (dayCell.modelData.isToday) return Theme.bg;
-                                            if (!dayCell.modelData.currentMonth) return Theme.fgDim;
-                                            return Theme.fg;
-                                        }
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 12
-                                        font.bold: dayCell.modelData.isToday
-                                    }
-                                }
-                            }
-                        }
-
-                        // Footer with Full Date
-                        Rectangle {
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 1
-                            color: Theme.pillBorder
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            horizontalAlignment: Text.AlignHCenter
-                            text: Qt.formatDateTime(clock.date, "dddd, dd MMMM yyyy")
-                            color: Theme.fgMuted
-                            font.family: Theme.fontFamily
-                            font.pixelSize: 11
-                        }
-                    }
+            // Lazy-loaded Monthly Calendar & Bluetooth Popups
+            LazyLoader {
+                id: calPopupLoader
+                active: root.calendarOpen
+                component: CalendarPopup {
+                    anchorWindow: barWindow
+                    anchorItem: clockPill
+                    clockDate: clock.date
+                    calendarViewDate: root.calendarViewDate
+                    calendarDays: root.calendarDays
+                    onPrevMonth: root.calMonthOffset -= 1
+                    onNextMonth: root.calMonthOffset += 1
                 }
             }
 
-            // Full Interactive Bluetooth Popup Window
-            PopupWindow {
-                id: btPopup
-                visible: root.bluetoothOpen
-                anchor {
-                    window: barWindow
-                    item: btPill
-                    edges: Edges.Bottom
-                    gravity: Edges.Bottom
-                }
-                implicitWidth: 350
-                implicitHeight: Math.min(540, btPopupCol.implicitHeight + 28)
-                color: "transparent"
-
-                Rectangle {
-                    anchors.fill: parent
-                    radius: 14
-                    color: Theme.bgGlass
-                    border.color: Theme.pillBorderActive
-                    border.width: 1.5
-
-                    ColumnLayout {
-                        id: btPopupCol
-                        anchors {
-                            top: parent.top
-                            left: parent.left
-                            right: parent.right
-                            margins: 14
-                        }
-                        spacing: 12
-
-                        // HEADER: Icon, Title, Scan Button, Power Toggle
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            Text {
-                                text: "󰂯"
-                                color: root.btPowered ? Theme.blue : Theme.fgDim
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 18
-                                font.bold: true
-                            }
-
-                            Text {
-                                text: "Bluetooth"
-                                color: Theme.fg
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 14
-                                font.bold: true
-                            }
-
-                            Item { Layout.fillWidth: true }
-
-                            // Scan / Refresh Button (only if powered)
-                            Rectangle {
-                                visible: root.btPowered
-                                Layout.preferredHeight: 26
-                                Layout.preferredWidth: scanRow.implicitWidth + 16
-                                radius: 7
-                                color: root.btDiscovering ? Theme.blueBg : (scanMouse.containsMouse ? Theme.bgAlt : "transparent")
-                                border.color: root.btDiscovering ? Theme.blue : Theme.pillBorder
-                                border.width: 1
-
-                                RowLayout {
-                                    id: scanRow
-                                    anchors.centerIn: parent
-                                    spacing: 5
-
-                                    Text {
-                                        text: root.btDiscovering ? "󰑐" : "󰂰"
-                                        color: root.btDiscovering ? Theme.blue : Theme.fgMuted
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 12
-                                    }
-
-                                    Text {
-                                        text: root.btDiscovering ? "Scanning" : "Scan"
-                                        color: root.btDiscovering ? Theme.blue : Theme.fg
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 11
-                                        font.bold: true
-                                    }
-                                }
-
-                                MouseArea {
-                                    id: scanMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        if (root.btDiscovering) {
-                                            root.stopBluetoothScan();
-                                        } else {
-                                            root.startBluetoothScan();
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Power Toggle Pill
-                            Rectangle {
-                                Layout.preferredHeight: 26
-                                Layout.preferredWidth: powerToggleRow.implicitWidth + 16
-                                radius: 7
-                                color: root.btPowered ? Theme.green : Theme.bgAlt
-                                opacity: pwrMouse.containsMouse ? 0.9 : 1.0
-
-                                RowLayout {
-                                    id: powerToggleRow
-                                    anchors.centerIn: parent
-                                    spacing: 4
-
-                                    Text {
-                                        text: root.btPowered ? "On" : "Off"
-                                        color: root.btPowered ? Theme.bg : Theme.fgMuted
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 11
-                                        font.bold: true
-                                    }
-                                }
-
-                                MouseArea {
-                                    id: pwrMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.toggleBluetoothPower()
-                                }
-                            }
-                        }
-
-                        // ACTION PENDING BANNER
-                        Rectangle {
-                            visible: root.btActionPending
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 28
-                            radius: 6
-                            color: Qt.rgba(224 / 255, 175 / 255, 104 / 255, 0.15)
-                            border.color: Theme.yellow
-                            border.width: 1
-
-                            RowLayout {
-                                anchors.centerIn: parent
-                                spacing: 6
-
-                                Text {
-                                    text: "󱥸"
-                                    color: Theme.yellow
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 12
-                                }
-
-                                Text {
-                                    text: root.btStatusMessage
-                                    color: Theme.fg
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 11
-                                }
-                            }
-                        }
-
-                        // AIRPODS PAIRING TIP BANNER
-                        Rectangle {
-                            visible: root.btPowered && !root.btConnected && root.btDiscovering
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: tipText.implicitHeight + 14
-                            radius: 8
-                            color: Qt.rgba(187 / 255, 154 / 255, 247 / 255, 0.12)
-                            border.color: Theme.purple
-                            border.width: 1
-
-                            RowLayout {
-                                anchors {
-                                    fill: parent
-                                    margins: 7
-                                }
-                                spacing: 8
-
-                                Text {
-                                    text: "󰥰"
-                                    color: Theme.purple
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 16
-                                }
-
-                                Text {
-                                    id: tipText
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.Wrap
-                                    text: "Pair AirPods: Put both in case, keep lid open, hold back button until light pulses white."
-                                    color: Theme.fgMuted
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 10
-                                }
-                            }
-                        }
-
-                        // BLUETOOTH OFF PLACEHOLDER
-                        ColumnLayout {
-                            visible: !root.btPowered
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: 120
-                            spacing: 8
-
-                            Text {
-                                Layout.alignment: Qt.AlignHCenter
-                                text: "󰂲"
-                                color: Theme.fgDim
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 36
-                            }
-
-                            Text {
-                                Layout.alignment: Qt.AlignHCenter
-                                text: "Bluetooth is disabled"
-                                color: Theme.fgDim
-                                font.family: Theme.fontFamily
-                                font.pixelSize: 12
-                            }
-
-                            Rectangle {
-                                Layout.alignment: Qt.AlignHCenter
-                                Layout.preferredHeight: 30
-                                Layout.preferredWidth: 120
-                                radius: 8
-                                color: Theme.blue
-                                opacity: enableMouse.containsMouse ? 0.9 : 1.0
-
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "Enable"
-                                    color: Theme.bg
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: 12
-                                    font.bold: true
-                                }
-
-                                MouseArea {
-                                    id: enableMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.toggleBluetoothPower()
-                                }
-                            }
-                        }
-
-                        // DEVICE LISTINGS (Scrollable)
-                        Flickable {
-                            id: btFlickable
-                            visible: root.btPowered
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: Math.min(380, deviceCol.implicitHeight)
-                            contentHeight: deviceCol.implicitHeight
-                            clip: true
-                            boundsBehavior: Flickable.StopAtBounds
-
-                            WheelHandler {
-                                target: btFlickable
-                            }
-
-                            ColumnLayout {
-                                id: deviceCol
-                                width: parent.width
-                                spacing: 10
-
-                                // 1. CONNECTED DEVICES
-                                ColumnLayout {
-                                    visible: root.btConnectedDevices.length > 0
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    Text {
-                                        text: "CONNECTED (" + root.btConnectedDevices.length + ")"
-                                        color: Theme.blue
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 10
-                                        font.bold: true
-                                    }
-
-                                    Repeater {
-                                        model: root.btConnectedDevices
-                                        delegate: Rectangle {
-                                            id: connDevItem
-                                            required property var modelData
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 46
-                                            radius: 8
-                                            color: Theme.bgAlt
-                                            border.color: Theme.blue
-                                            border.width: 1
-
-                                            RowLayout {
-                                                anchors {
-                                                    fill: parent
-                                                    leftMargin: 10
-                                                    rightMargin: 8
-                                                }
-                                                spacing: 8
-
-                                                Text {
-                                                    text: connDevItem.modelData.icon || "󰂱"
-                                                    color: Theme.blue
-                                                    font.family: Theme.fontFamily
-                                                    font.pixelSize: 18
-                                                }
-
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 2
-
-                                                    Text {
-                                                        text: connDevItem.modelData.alias || connDevItem.modelData.name || connDevItem.modelData.mac
-                                                        color: Theme.fg
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 12
-                                                        font.bold: true
-                                                        elide: Text.ElideRight
-                                                        Layout.fillWidth: true
-                                                    }
-
-                                                    RowLayout {
-                                                        spacing: 6
-
-                                                        Rectangle {
-                                                            Layout.preferredWidth: 6
-                                                            Layout.preferredHeight: 6
-                                                            radius: 3
-                                                            color: Theme.green
-                                                        }
-
-                                                        Text {
-                                                            text: {
-                                                                let s = "Connected";
-                                                                if (connDevItem.modelData.battery !== undefined && connDevItem.modelData.battery >= 0) {
-                                                                    s += " • " + connDevItem.modelData.battery + "% 󰥉";
-                                                                }
-                                                                return s;
-                                                            }
-                                                            color: Theme.green
-                                                            font.family: Theme.fontFamily
-                                                            font.pixelSize: 10
-                                                        }
-                                                    }
-                                                }
-
-                                                // Disconnect Button
-                                                Rectangle {
-                                                    Layout.preferredHeight: 26
-                                                    Layout.preferredWidth: disconText.implicitWidth + 14
-                                                    radius: 6
-                                                    color: disconMouse.containsMouse ? Qt.rgba(247 / 255, 118 / 255, 142 / 255, 0.25) : Theme.pillBg
-                                                    border.color: disconMouse.containsMouse ? Theme.red : Theme.pillBorder
-                                                    border.width: 1
-
-                                                    Text {
-                                                        id: disconText
-                                                        anchors.centerIn: parent
-                                                        text: "Disconnect"
-                                                        color: disconMouse.containsMouse ? Theme.red : Theme.fgMuted
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 10
-                                                        font.bold: true
-                                                    }
-
-                                                    MouseArea {
-                                                        id: disconMouse
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: root.disconnectBluetoothDevice(connDevItem.modelData.mac, connDevItem.modelData.alias || connDevItem.modelData.name)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 2. PAIRED DEVICES
-                                ColumnLayout {
-                                    visible: root.btPairedDevices.length > 0
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    Text {
-                                        text: "SAVED DEVICES (" + root.btPairedDevices.length + ")"
-                                        color: Theme.fgDim
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: 10
-                                        font.bold: true
-                                    }
-
-                                    Repeater {
-                                        model: root.btPairedDevices
-                                        delegate: Rectangle {
-                                            id: pairedDevItem
-                                            required property var modelData
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 42
-                                            radius: 8
-                                            color: pairedItemMouse.containsMouse ? Theme.pillBgHover : Theme.pillBg
-                                            border.color: Theme.pillBorder
-                                            border.width: 1
-
-                                            RowLayout {
-                                                anchors {
-                                                    fill: parent
-                                                    leftMargin: 10
-                                                    rightMargin: 8
-                                                }
-                                                spacing: 8
-
-                                                Text {
-                                                    text: pairedDevItem.modelData.icon || "󰂯"
-                                                    color: pairedDevItem.modelData.is_airpods ? Theme.purple : Theme.fgMuted
-                                                    font.family: Theme.fontFamily
-                                                    font.pixelSize: 16
-                                                }
-
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 2
-
-                                                    Text {
-                                                        text: pairedDevItem.modelData.alias || pairedDevItem.modelData.name || pairedDevItem.modelData.mac
-                                                        color: Theme.fg
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 12
-                                                        elide: Text.ElideRight
-                                                        Layout.fillWidth: true
-                                                    }
-
-                                                    Text {
-                                                        text: pairedDevItem.modelData.mac
-                                                        color: Theme.fgDim
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 9
-                                                    }
-                                                }
-
-                                                // Connect Button
-                                                Rectangle {
-                                                    Layout.preferredHeight: 24
-                                                    Layout.preferredWidth: conText.implicitWidth + 12
-                                                    radius: 6
-                                                    color: conMouse.containsMouse ? Theme.blue : Theme.blueBg
-                                                    border.color: Theme.blue
-                                                    border.width: 1
-
-                                                    Text {
-                                                        id: conText
-                                                        anchors.centerIn: parent
-                                                        text: "Connect"
-                                                        color: conMouse.containsMouse ? Theme.bg : Theme.blue
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 10
-                                                        font.bold: true
-                                                    }
-
-                                                    MouseArea {
-                                                        id: conMouse
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: root.connectBluetoothDevice(pairedDevItem.modelData.mac, pairedDevItem.modelData.alias || pairedDevItem.modelData.name)
-                                                    }
-                                                }
-
-                                                // Remove / Forget Button
-                                                Rectangle {
-                                                    Layout.preferredHeight: 24
-                                                    Layout.preferredWidth: 24
-                                                    radius: 6
-                                                    color: rmMouse.containsMouse ? Qt.rgba(247 / 255, 118 / 255, 142 / 255, 0.2) : "transparent"
-
-                                                    Text {
-                                                        anchors.centerIn: parent
-                                                        text: "󰅖"
-                                                        color: rmMouse.containsMouse ? Theme.red : Theme.fgDim
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 12
-                                                    }
-
-                                                    MouseArea {
-                                                        id: rmMouse
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: root.removeBluetoothDevice(pairedDevItem.modelData.mac, pairedDevItem.modelData.alias || pairedDevItem.modelData.name)
-                                                    }
-                                                }
-                                            }
-
-                                            MouseArea {
-                                                id: pairedItemMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                z: -1
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 3. DISCOVERED DEVICES
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 6
-
-                                        Text {
-                                            text: "DISCOVERED DEVICES"
-                                            color: Theme.fgDim
-                                            font.family: Theme.fontFamily
-                                            font.pixelSize: 10
-                                            font.bold: true
-                                        }
-
-                                        Item { Layout.fillWidth: true }
-
-                                        Text {
-                                            visible: root.btDiscovering
-                                            text: "󰑐 Searching..."
-                                            color: Theme.blue
-                                            font.family: Theme.fontFamily
-                                            font.pixelSize: 10
-                                        }
-                                    }
-
-                                    // Empty State
-                                    Rectangle {
-                                        visible: root.btDiscoveredDevices.length === 0
-                                        Layout.fillWidth: true
-                                        Layout.preferredHeight: 60
-                                        radius: 8
-                                        color: Theme.pillBg
-                                        border.color: Theme.pillBorder
-                                        border.width: 1
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: root.btDiscovering ? "Scanning for nearby devices..." : "Click 'Scan' to discover AirPods or other devices"
-                                            color: Theme.fgDim
-                                            font.family: Theme.fontFamily
-                                            font.pixelSize: 11
-                                        }
-                                    }
-
-                                    Repeater {
-                                        model: root.btDiscoveredDevices
-                                        delegate: Rectangle {
-                                            id: discDevItem
-                                            required property var modelData
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: 42
-                                            radius: 8
-                                            color: discDevItem.modelData.is_airpods
-                                                ? Qt.rgba(187 / 255, 154 / 255, 247 / 255, 0.12)
-                                                : (discMouse.containsMouse ? Theme.pillBgHover : Theme.pillBg)
-                                            border.color: discDevItem.modelData.is_airpods ? Theme.purple : Theme.pillBorder
-                                            border.width: 1
-
-                                            RowLayout {
-                                                anchors {
-                                                    fill: parent
-                                                    leftMargin: 10
-                                                    rightMargin: 8
-                                                }
-                                                spacing: 8
-
-                                                Text {
-                                                    text: discDevItem.modelData.icon || "󰂯"
-                                                    color: discDevItem.modelData.is_airpods ? Theme.purple : Theme.fgMuted
-                                                    font.family: Theme.fontFamily
-                                                    font.pixelSize: 16
-                                                }
-
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true
-                                                    spacing: 2
-
-                                                    RowLayout {
-                                                        spacing: 6
-
-                                                        Text {
-                                                            text: discDevItem.modelData.name || discDevItem.modelData.mac
-                                                            color: discDevItem.modelData.is_airpods ? Theme.purple : Theme.fg
-                                                            font.family: Theme.fontFamily
-                                                            font.pixelSize: 12
-                                                            font.bold: discDevItem.modelData.is_airpods
-                                                            elide: Text.ElideRight
-                                                            Layout.fillWidth: true
-                                                        }
-
-                                                        Rectangle {
-                                                            visible: discDevItem.modelData.is_airpods
-                                                            Layout.preferredHeight: 16
-                                                            Layout.preferredWidth: airpodBadgeText.implicitWidth + 8
-                                                            radius: 4
-                                                            color: Theme.purple
-                                                            Text {
-                                                                id: airpodBadgeText
-                                                                anchors.centerIn: parent
-                                                                text: "AirPods"
-                                                                color: Theme.bg
-                                                                font.family: Theme.fontFamily
-                                                                font.pixelSize: 9
-                                                                font.bold: true
-                                                            }
-                                                        }
-                                                    }
-
-                                                    Text {
-                                                        text: discDevItem.modelData.mac
-                                                        color: Theme.fgDim
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 9
-                                                    }
-                                                }
-
-                                                // Pair Button
-                                                Rectangle {
-                                                    Layout.preferredHeight: 24
-                                                    Layout.preferredWidth: pairText.implicitWidth + 14
-                                                    radius: 6
-                                                    color: pairMouse.containsMouse
-                                                        ? (discDevItem.modelData.is_airpods ? Theme.purple : Theme.blue)
-                                                        : (discDevItem.modelData.is_airpods ? Theme.purpleBg : Theme.blueBg)
-                                                    border.color: discDevItem.modelData.is_airpods ? Theme.purple : Theme.blue
-                                                    border.width: 1
-
-                                                    Text {
-                                                        id: pairText
-                                                        anchors.centerIn: parent
-                                                        text: "Pair"
-                                                        color: pairMouse.containsMouse
-                                                            ? Theme.bg
-                                                            : (discDevItem.modelData.is_airpods ? Theme.purple : Theme.blue)
-                                                        font.family: Theme.fontFamily
-                                                        font.pixelSize: 10
-                                                        font.bold: true
-                                                    }
-
-                                                    MouseArea {
-                                                        id: pairMouse
-                                                        anchors.fill: parent
-                                                        hoverEnabled: true
-                                                        cursorShape: Qt.PointingHandCursor
-                                                        onClicked: root.pairBluetoothDevice(discDevItem.modelData.mac, discDevItem.modelData.name)
-                                                    }
-                                                }
-                                            }
-
-                                            MouseArea {
-                                                id: discMouse
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                z: -1
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            LazyLoader {
+                id: btPopupLoader
+                active: root.bluetoothOpen
+                component: BluetoothPopup {
+                    anchorWindow: barWindow
+                    anchorItem: btPill
+                    barRoot: root
                 }
             }
         }

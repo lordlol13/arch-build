@@ -43,9 +43,16 @@ EXT_LOWER="$(echo "$EXT" | tr '[:upper:]' '[:lower:]')"
 mkdir -p "$(dirname "$STATE_FILE")"
 echo "$TARGET" > "$STATE_FILE"
 
-# Stop any running wallpaper daemons cleanly (matches both mpvpaper and mpvpaper-holder)
-pkill -9 mpvpaper 2>/dev/null
-pkill -x hyprpaper 2>/dev/null
+stop_mpvpaper() {
+    if pgrep -x mpvpaper >/dev/null 2>&1 || pgrep -f mpvpaper-holder >/dev/null 2>&1; then
+        pkill mpvpaper 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            pgrep -x mpvpaper >/dev/null 2>&1 || break
+            sleep 0.05
+        done
+        pkill -9 mpvpaper 2>/dev/null || true
+    fi
+}
 
 # Pin Aquamarine, EGL, Vulkan, and VAAPI to Intel iGPU so NVIDIA RTX 4050 never wakes from D3cold
 export AQ_DRM_DEVICES="/home/aloha/.config/hypr/intel-igpu"
@@ -56,8 +63,10 @@ export CUDA_VISIBLE_DEVICES="-1"
 
 case "$EXT_LOWER" in
     mp4|mkv|webm|gif)
+        stop_mpvpaper
+        pkill -x hyprpaper 2>/dev/null || true
         # Live wallpaper pinned to Intel iGPU VAAPI render node so Nvidia RTX 4050 stays in D3cold sleep
-        # Pass no-config vo=libmpv gpu-hwdec-interop=vaapi so libmpv never probes CUDA/NVIDIA or heavy shaders
+        # -p -a max auto-pauses video decoding whenever a window is maximized or fullscreen
         mpvpaper -p -a max -o "no-config vo=libmpv gpu-hwdec-interop=vaapi no-audio loop hwdec=vaapi drm-device=/dev/dri/by-path/pci-0000:00:02.0-card vaapi-device=/dev/dri/by-path/pci-0000:00:02.0-render profile=fast" '*' "$TARGET" >/dev/null 2>&1 & disown
         # Extract a preview frame for hyprlock so the lock screen matches the live wallpaper
         if command -v ffmpeg >/dev/null 2>&1 && [ -f "$HYPRLOCK_CONF" ]; then
@@ -73,6 +82,7 @@ case "$EXT_LOWER" in
         echo "Live wallpaper set to: $(basename "$TARGET")"
         ;;
     jpg|jpeg|png|webp)
+        stop_mpvpaper
         cat > "$HYPRPAPER_CONF" << EOF
 splash = false
 
@@ -85,7 +95,15 @@ EOF
         if [ -f "$HYPRLOCK_CONF" ]; then
             sed -i "s|^[[:space:]]*path = .*|    path = $TARGET|" "$HYPRLOCK_CONF"
         fi
-        hyprpaper >/dev/null 2>&1 & disown
+        # Reload seamlessly over IPC if hyprpaper is already running (zero black-screen flash)
+        if pgrep -x hyprpaper >/dev/null 2>&1; then
+            if ! hyprctl hyprpaper wallpaper ",$TARGET,cover" >/dev/null 2>&1; then
+                pkill -x hyprpaper 2>/dev/null || true
+                hyprpaper >/dev/null 2>&1 & disown
+            fi
+        else
+            hyprpaper >/dev/null 2>&1 & disown
+        fi
         if [ "$IS_RESTORE" -eq 0 ]; then
             /home/aloha/.local/bin/notify-send -a "Wallpaper" -i "$TARGET" "Wallpaper Active" "$(basename "$TARGET")"
         fi

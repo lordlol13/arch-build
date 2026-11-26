@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Launch an application, game, or CUDA/ML workload on the NVIDIA RTX 4050 Mobile dGPU,
+# cleanly overriding session-wide Intel iGPU power-saving environment variables.
+
+if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    echo "Usage: dgpu-run <command> [args...]"
+    echo "Run an application or ML/CUDA workload on the NVIDIA RTX 4050 dGPU."
+    exit 0
+fi
+
+unset AQ_DRM_DEVICES LIBVA_DRIVER_NAME __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES CUDA_VISIBLE_DEVICES
+export __NV_PRIME_RENDER_OFFLOAD=1
+export __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0
+export __GLX_VENDOR_LIBRARY_NAME=nvidia
+export __VK_LAYER_NV_optimus=NVIDIA_only
+
+exec "$@"

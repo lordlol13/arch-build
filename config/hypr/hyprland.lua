@@ -141,14 +141,16 @@ hl.config({
         },
 
         blur = {
-            enabled    = true,
-            size       = 6,
-            passes     = 3,
-            noise      = 0.0117,
-            contrast   = 0.95,
-            brightness = 0.90,
-            vibrancy   = 0.2100,
-            popups     = true,
+            enabled           = true,
+            size              = 7,
+            passes            = 2,
+            new_optimizations = true,
+            xray              = true,
+            noise             = 0.0117,
+            contrast          = 0.95,
+            brightness        = 0.90,
+            vibrancy          = 0.2100,
+            popups            = true,
         },
     },
 
@@ -335,10 +337,10 @@ hl.bind(mainMod .. " + mouse:272", hl.dsp.window.drag(),   { mouse = true })
 hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
 
 -- Laptop multimedia keys for volume and LCD brightness (with Quickshell OSD feedback)
-hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ && quickshell ipc call osd volume"), { locked = true, repeating = true })
-hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- && quickshell ipc call osd volume"),      { locked = true, repeating = true })
-hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && quickshell ipc call osd volume"),     { locked = true })
-hl.bind("XF86AudioMicMute",     hl.dsp.exec_cmd("wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && quickshell ipc call osd mic"),      { locked = true })
+hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("quickshell ipc call osd volumeUp"),                          { locked = true, repeating = true })
+hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("quickshell ipc call osd volumeDown"),                        { locked = true, repeating = true })
+hl.bind("XF86AudioMute",        hl.dsp.exec_cmd("quickshell ipc call osd volumeMute"),                        { locked = true })
+hl.bind("XF86AudioMicMute",     hl.dsp.exec_cmd("quickshell ipc call osd micMute"),                           { locked = true })
 hl.bind("XF86MonBrightnessUp",  hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%+ && quickshell ipc call osd brightness"),              { locked = true, repeating = true })
 hl.bind("XF86MonBrightnessDown",hl.dsp.exec_cmd("brightnessctl -e4 -n2 set 5%- && quickshell ipc call osd brightness"),              { locked = true, repeating = true })
 
@@ -413,6 +415,16 @@ hl.window_rule({
     match = { class = "^wiremix$" },
 
     size   = "720 460",
+    center = true,
+    float  = true,
+})
+
+-- Float nmtui TUI network manager when launched from Quickshell bar
+hl.window_rule({
+    name  = "float-nmtui",
+    match = { class = "^nmtui$" },
+
+    size   = "720 500",
     center = true,
     float  = true,
 })

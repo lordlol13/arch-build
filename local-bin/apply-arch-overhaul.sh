@@ -321,16 +321,25 @@ if [[ -f /var/lib/pacman/db.lck ]] && ! pgrep -x pacman >/dev/null 2>&1; then
   rm -f /var/lib/pacman/db.lck
 fi
 
+# Swap nvidia-open-dkms -> precompiled nvidia-open-lts so kernel updates skip slow DKMS builds
+if pacman -Q nvidia-open-dkms >/dev/null 2>&1 && ! pacman -Q nvidia-open-lts >/dev/null 2>&1; then
+  info "Replacing nvidia-open-dkms with precompiled nvidia-open-lts..."
+  pacman -Rdd --noconfirm nvidia-open-dkms
+fi
+
 pacman -S --needed --noconfirm \
   linux-lts \
   linux-lts-headers \
+  nvidia-open-lts \
   wireless-regdb \
   thermald \
   python-gobject \
   pacman-contrib \
-  jq
+  jq \
+  uv \
+  btop
 
-ok "Stabilization packages and tools installed."
+ok "Stabilization packages and fast CLI/Python tools (nvidia-open-lts, uv, btop) installed."
 
 systemctl enable --now thermald.service
 systemctl enable NetworkManager-dispatcher.service
@@ -339,14 +348,25 @@ systemctl enable NetworkManager-dispatcher.service
 systemctl enable --now paccache.timer
 ok "Enabled paccache.timer."
 
-# Tune /etc/makepkg.conf for parallel builds using all CPU threads
+# Tune /etc/pacman.conf for parallel downloads and readable upgrade tables
+backup_file /etc/pacman.conf
+sed -i 's|^#VerbosePkgLists|VerbosePkgLists|' /etc/pacman.conf
+sed -i 's|^#\?ParallelDownloads.*|ParallelDownloads = 10|' /etc/pacman.conf
+ok "Configured VerbosePkgLists and ParallelDownloads = 10 in /etc/pacman.conf."
+
+# Tune /etc/makepkg.conf for parallel builds and multi-threaded fast zstd compression
 backup_file /etc/makepkg.conf
 if grep -qE '^#?MAKEFLAGS=' /etc/makepkg.conf; then
   sed -i 's|^#\?MAKEFLAGS=.*|MAKEFLAGS="-j$(nproc)"|' /etc/makepkg.conf
 else
   printf '\nMAKEFLAGS="-j$(nproc)"\n' >> /etc/makepkg.conf
 fi
-ok "Configured MAKEFLAGS=\"-j\$(nproc)\" in /etc/makepkg.conf."
+if grep -qE '^#?COMPRESSZST=' /etc/makepkg.conf; then
+  sed -i 's|^#\?COMPRESSZST=.*|COMPRESSZST=(zstd -c -T0 --fast -)|' /etc/makepkg.conf
+else
+  printf 'COMPRESSZST=(zstd -c -T0 --fast -)\n' >> /etc/makepkg.conf
+fi
+ok "Configured MAKEFLAGS=\"-j\$(nproc)\" and multi-threaded COMPRESSZST in /etc/makepkg.conf."
 
 # Configure reflector and enable weekly mirror refresh timer
 backup_file /etc/xdg/reflector/reflector.conf
@@ -375,10 +395,10 @@ info "Running post-apply verification checks..."
 
 echo "--- Package Versions (mesa & vulkan-intel should match) ---"
 pacman -Q mesa vulkan-intel vulkan-mesa-implicit-layers pacman-contrib jq \
-  linux-lts linux-lts-headers nvidia-open-dkms grub
+  linux-lts linux-lts-headers nvidia-open-lts uv btop grub
 
 echo "--- makepkg.conf & reflector.conf ---"
-grep -n '^MAKEFLAGS=' /etc/makepkg.conf
+grep -nE '^(MAKEFLAGS|COMPRESSZST)=' /etc/makepkg.conf
 cat /etc/xdg/reflector/reflector.conf
 
 echo "--- NVIDIA RTX 4050 Runtime PM (waiting 3s for D3cold transition) ---"

@@ -15,6 +15,8 @@ Scope {
     property string mode: "apps"
     property var clipboardEntries: []
     property var wallpaperEntries: []
+    property var appFrecency: ({})
+    property var clipThumbMap: ({})
 
     readonly property var powerEntries: [
         { name: "Lock Screen", desc: "Lock session with hyprlock (SUPER + L)", iconText: "󰌾", cmd: ["loginctl", "lock-session"] },
@@ -24,6 +26,39 @@ Scope {
         { name: "Reboot System", desc: "Restart Arch Linux", iconText: "󰜉", cmd: ["systemctl", "reboot"] },
         { name: "Power Off", desc: "Shut down laptop completely", iconText: "⏻", cmd: ["systemctl", "poweroff"] }
     ]
+
+    FileView {
+        id: frecencyFile
+        path: Quickshell.env("HOME") + "/.cache/quickshell_frecency.json"
+        blockLoading: true
+        printErrors: false
+    }
+
+    Component.onCompleted: {
+        try {
+            const raw = (frecencyFile.text() || "").trim();
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === "object") {
+                    root.appFrecency = parsed;
+                }
+            }
+        } catch (e) {
+            root.appFrecency = ({});
+        }
+    }
+
+    function recordAppLaunch(appId) {
+        if (!appId) return;
+        const updated = Object.assign({}, root.appFrecency);
+        updated[appId] = (updated[appId] || 0) + 1;
+        root.appFrecency = updated;
+        try {
+            frecencyFile.setText(JSON.stringify(updated));
+        } catch (e) {
+            console.warn("Could not save frecency:", e);
+        }
+    }
 
     function openMode(targetMode) {
         mode = targetMode;
@@ -82,19 +117,46 @@ Scope {
             onStreamFinished: {
                 const lines = text.split("\n");
                 const items = [];
+                let hasImage = false;
                 for (let i = 0; i < lines.length; i++) {
                     const line = lines[i];
                     if (!line.trim()) continue;
                     const tabIdx = line.indexOf("\t");
+                    const clipId = tabIdx !== -1 ? line.substring(0, tabIdx).trim() : "";
                     const preview = tabIdx !== -1 ? line.substring(tabIdx + 1) : line;
+                    const isImage = /\[\[\s*binary data.*\b(png|jpg|jpeg|webp|bmp|gif)\b/i.test(preview);
+                    if (isImage) hasImage = true;
                     items.push({
                         raw: line,
+                        clipId: clipId,
+                        isImage: isImage,
                         name: preview,
-                        desc: "Entry #" + (i + 1) + " • Press Enter to copy",
+                        desc: "Entry #" + (i + 1) + (isImage ? " • Image • Press Enter to copy" : " • Press Enter to copy"),
                         isClipboard: true
                     });
                 }
                 root.clipboardEntries = items;
+                if (hasImage && !clipThumbProc.running) {
+                    clipThumbProc.running = true;
+                } else if (!hasImage) {
+                    root.clipThumbMap = ({});
+                }
+            }
+        }
+    }
+
+    Process {
+        id: clipThumbProc
+        command: ["/home/aloha/.config/quickshell/scripts/clip_thumbs.py", "--sync"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const trimmed = text.trim();
+                if (!trimmed) return;
+                try {
+                    root.clipThumbMap = JSON.parse(trimmed);
+                } catch (e) {
+                    console.error("Clipboard thumb JSON error:", e);
+                }
             }
         }
     }
@@ -207,6 +269,7 @@ Scope {
             }
 
             const raw = DesktopEntries.applications.values;
+            const frecency = root.appFrecency || ({});
             const result = [];
             for (let i = 0; i < raw.length; i++) {
                 const entry = raw[i];
@@ -232,6 +295,9 @@ Scope {
                     if (aStarts && !bStarts) return -1;
                     if (!aStarts && bStarts) return 1;
                 }
+                const fa = frecency[a.id] || 0;
+                const fb = frecency[b.id] || 0;
+                if (fb !== fa) return fb - fa;
                 return an.localeCompare(bn);
             });
             return result;
@@ -261,11 +327,16 @@ Scope {
                     Hyprland.dispatch(Hyprland.usingLua ? "hl.dsp.exit()" : "exit");
                 } else if (root.mode === "power" && item.cmd) {
                     Quickshell.execDetached(item.cmd);
-                } else if (item.runInTerminal && item.command && item.command.length > 0) {
-                    const appClass = item.command[0].split("/").pop();
-                    Quickshell.execDetached(["kitty", "--class", appClass, "-e"].concat(item.command));
-                } else if (item.execute) {
-                    item.execute();
+                } else {
+                    if (item.id) {
+                        root.recordAppLaunch(item.id);
+                    }
+                    if (item.runInTerminal && item.command && item.command.length > 0) {
+                        const appClass = item.command[0].split("/").pop();
+                        Quickshell.execDetached(["kitty", "--class", appClass, "-e"].concat(item.command));
+                    } else if (item.execute) {
+                        item.execute();
+                    }
                 }
             }
         }
@@ -438,7 +509,9 @@ Scope {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     Quickshell.execDetached(["cliphist", "wipe"]);
+                                    Quickshell.execDetached(["/home/aloha/.config/quickshell/scripts/clip_thumbs.py", "--clear"]);
                                     root.clipboardEntries = [];
+                                    root.clipThumbMap = ({});
                                 }
                             }
                         }
@@ -495,6 +568,10 @@ Scope {
                                     ? Quickshell.iconPath(entryRect.modelData.icon, true)
                                     : ""
 
+                                readonly property string clipThumbPath: (root.mode === "clipboard" && entryRect.modelData && entryRect.modelData.isImage && entryRect.modelData.clipId && root.clipThumbMap[entryRect.modelData.clipId])
+                                    ? root.clipThumbMap[entryRect.modelData.clipId]
+                                    : ""
+
                                 IconImage {
                                     anchors.centerIn: parent
                                     visible: iconBox.iconUrl !== ""
@@ -502,9 +579,19 @@ Scope {
                                     source: iconBox.iconUrl
                                 }
 
+                                Image {
+                                    anchors.fill: parent
+                                    visible: iconBox.clipThumbPath !== ""
+                                    source: iconBox.clipThumbPath !== "" ? ("file://" + iconBox.clipThumbPath) : ""
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    sourceSize.width: 48
+                                    sourceSize.height: 48
+                                }
+
                                 Text {
                                     anchors.centerIn: parent
-                                    visible: iconBox.iconUrl === ""
+                                    visible: iconBox.iconUrl === "" && iconBox.clipThumbPath === ""
                                     text: {
                                         if (root.mode === "clipboard") return "󰅌";
                                         if (root.mode === "wallpaper") return (entryRect.modelData && entryRect.modelData.isVideo) ? "󰕧" : "󰸉";

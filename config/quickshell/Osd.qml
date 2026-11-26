@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
+import Quickshell.Services.Pipewire
 import QtQuick
 import QtQuick.Layouts
 
@@ -17,6 +18,13 @@ Scope {
 
     signal volumeUpdated(int vol, bool muted)
     signal brightnessUpdated(int pct)
+
+    PwObjectTracker {
+        objects: [Pipewire.defaultAudioSink, Pipewire.defaultAudioSource]
+    }
+
+    readonly property bool hasSinkAudio: Pipewire.defaultAudioSink !== null && Pipewire.defaultAudioSink.audio !== null
+    readonly property bool hasSourceAudio: Pipewire.defaultAudioSource !== null && Pipewire.defaultAudioSource.audio !== null
 
     function showVolume(vol, muted) {
         if (muted) {
@@ -77,15 +85,106 @@ Scope {
     }
 
     function triggerVolume() {
-        volCheckProc.running = true;
+        if (hasSinkAudio) {
+            const audio = Pipewire.defaultAudioSink.audio;
+            const vol = Math.round(audio.volume * 100);
+            const muted = !!audio.muted;
+            volumeUpdated(vol, muted);
+            showVolume(vol, muted);
+        } else {
+            volCheckProc.running = true;
+        }
+    }
+
+    function adjustVolume(delta) {
+        if (hasSinkAudio) {
+            const audio = Pipewire.defaultAudioSink.audio;
+            const nextVol = Math.max(0.0, Math.min(1.0, Math.round((audio.volume + delta) * 20) / 20));
+            audio.volume = nextVol;
+            const pct = Math.round(nextVol * 100);
+            const muted = !!audio.muted;
+            volumeUpdated(pct, muted);
+            showVolume(pct, muted);
+        } else {
+            const arg = delta >= 0 ? Math.round(delta * 100) + "%+" : Math.round(-delta * 100) + "%-";
+            volStepProc.command = delta >= 0
+                ? ["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", arg]
+                : ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", arg];
+            volStepProc.running = true;
+        }
+    }
+
+    function toggleMute() {
+        if (hasSinkAudio) {
+            const audio = Pipewire.defaultAudioSink.audio;
+            const nextMuted = !audio.muted;
+            audio.muted = nextMuted;
+            const pct = Math.round(audio.volume * 100);
+            volumeUpdated(pct, nextMuted);
+            showVolume(pct, nextMuted);
+        } else {
+            volStepProc.command = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"];
+            volStepProc.running = true;
+        }
     }
 
     function triggerMic() {
-        micCheckProc.running = true;
+        if (hasSourceAudio) {
+            const audio = Pipewire.defaultAudioSource.audio;
+            showMic(Math.round(audio.volume * 100), !!audio.muted);
+        } else {
+            micCheckProc.running = true;
+        }
+    }
+
+    function toggleMicMute() {
+        if (hasSourceAudio) {
+            const audio = Pipewire.defaultAudioSource.audio;
+            const nextMuted = !audio.muted;
+            audio.muted = nextMuted;
+            showMic(Math.round(audio.volume * 100), nextMuted);
+        } else {
+            micStepProc.running = true;
+        }
     }
 
     function triggerBrightness() {
+        sysfsCurBright.reload();
+        sysfsMaxBright.reload();
+        const cur = parseInt((sysfsCurBright.text() || "").trim());
+        const max = parseInt((sysfsMaxBright.text() || "").trim());
+        if (!isNaN(cur) && !isNaN(max) && max > 0) {
+            const val = Math.round((cur / max) * 100);
+            brightnessUpdated(val);
+            showBrightness(val);
+            return;
+        }
         brightCheckProc.running = true;
+    }
+
+    FileView {
+        id: sysfsCurBright
+        path: "/sys/class/backlight/intel_backlight/brightness"
+        blockLoading: true
+        printErrors: false
+    }
+
+    FileView {
+        id: sysfsMaxBright
+        path: "/sys/class/backlight/intel_backlight/max_brightness"
+        blockLoading: true
+        printErrors: false
+    }
+
+    Process {
+        id: volStepProc
+        onExited: (code, status) => volCheckProc.running = true
+    }
+
+    Process {
+        id: micStepProc
+        command: ["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]
+        onExited: (code, status) => micCheckProc.running = true
     }
 
     Process {
@@ -121,13 +220,16 @@ Scope {
 
     Process {
         id: brightCheckProc
-        command: ["sh", "-c", "brightnessctl -m 2>/dev/null | awk -F, '{gsub(\"%\",\"\",$4); print $4}'"]
+        command: ["brightnessctl", "-m"]
         stdout: SplitParser {
             onRead: data => {
-                const val = parseInt(data.trim());
-                if (!isNaN(val)) {
-                    root.brightnessUpdated(val);
-                    root.showBrightness(val);
+                const parts = data.trim().split(",");
+                if (parts.length >= 4) {
+                    const val = parseInt(parts[3].replace("%", ""));
+                    if (!isNaN(val)) {
+                        root.brightnessUpdated(val);
+                        root.showBrightness(val);
+                    }
                 }
             }
         }

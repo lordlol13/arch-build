@@ -5,12 +5,15 @@
 set -u
 
 MODE="${1:-sleep}"
-LOCK_FILE="/tmp/hypr-session-recover.lock"
-STAMP_FILE="/tmp/hypr-session-recover.last"
+RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -d "$RUNTIME_BASE" ] || RUNTIME_BASE="/tmp"
+LOCK_FILE="$RUNTIME_BASE/hypr-session-recover.lock"
+STAMP_FILE="$RUNTIME_BASE/hypr-session-recover.last"
+DIM_FILE="$RUNTIME_BASE/hypr_dimmed"
 
 # Ensure HYPRLAND_INSTANCE_SIGNATURE is set if invoked from a minimal environment
-if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && [ -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" ]; then
-    HYPRLAND_INSTANCE_SIGNATURE="$(ls -1 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -n1)"
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && [ -d "$RUNTIME_BASE/hypr" ]; then
+    HYPRLAND_INSTANCE_SIGNATURE="$(ls -1 "$RUNTIME_BASE/hypr" 2>/dev/null | head -n1)"
     export HYPRLAND_INSTANCE_SIGNATURE
 fi
 
@@ -38,12 +41,12 @@ fi
 hyprctl dispatch 'hl.dsp.dpms({action = "on"})' >/dev/null 2>&1 || true
 
 # Restore backlight brightness if dimmed or left below 10%
-if [ -f /tmp/hypr_dimmed ]; then
-    rm -f /tmp/hypr_dimmed
+if [ -f "$DIM_FILE" ] || [ -f /tmp/hypr_dimmed ]; then
+    rm -f "$DIM_FILE" /tmp/hypr_dimmed
     brightnessctl -r >/dev/null 2>&1 || true
 fi
-CUR_BRIGHT="$(brightnessctl get 2>/dev/null || echo 9999)"
-if [ "$CUR_BRIGHT" -lt 1920 ] 2>/dev/null; then
+CUR_PCT="$(brightnessctl -m 2>/dev/null | awk -F, '{gsub("%","",$4); print $4+0}')"
+if [ -n "$CUR_PCT" ] && [ "$CUR_PCT" -lt 10 ] 2>/dev/null; then
     brightnessctl set 50% >/dev/null 2>&1 || true
 fi
 

@@ -6,7 +6,7 @@ Reproducible configuration backup and package manifests for this Arch Linux lapt
 
 - `config/` — User desktop configs from `~/.config/` (`hypr`, `quickshell`, `kitty`, `nvim`, `mpv`, `yazi`, `fastfetch`, `obsidian/user-flags.conf`, `gtk-3.0`, `gtk-4.0`)
 - `home/` — Shell startup files (`.bashrc`, `.bash_profile`)
-- `local-bin/` — Custom helper scripts from `~/.local/bin/` (`notify-send`, `set-video-wallpaper`, `take-screenshot`, `apply-arch-overhaul.sh`, `sync-dotfiles`)
+- `local-bin/` — Custom helper scripts from `~/.local/bin/` (`notify-send`, `set-video-wallpaper`, `take-screenshot`, `dgpu-run`, `hypr-session-recover`, `apply-arch-overhaul.sh`, `sync-dotfiles`)
 - `etc/` — Readable system configuration snapshots from `/etc/` (`mkinitcpio`, `kernel/cmdline`, `modprobe.d`, `sysctl.d`, `udev/rules.d`, `systemd`, `nftables.conf`, `pacman.conf`, `reflector.conf`, `hosts`)
 - `packages-repo.txt` — Explicitly installed official Arch repo packages (`pacman -Qqen`)
 - `packages-aur.txt` — Explicitly installed AUR / foreign packages (`pacman -Qqem`)
