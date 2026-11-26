@@ -6,6 +6,7 @@ bat
 bluez
 bluez-utils
 brightnessctl
+btop
 cliphist
 efibootmgr
 egl-wayland
@@ -41,7 +42,7 @@ nano
 neovim
 networkmanager
 noto-fonts-emoji
-nvidia-open-dkms
+nvidia-open-lts
 nvidia-utils
 nvtop
 obsidian
@@ -67,6 +68,7 @@ thermald
 ttf-jetbrains-mono-nerd
 unzip
 upower
+uv
 vulkan-intel
 wireless-regdb
 wiremix
