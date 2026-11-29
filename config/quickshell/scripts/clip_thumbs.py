@@ -18,7 +18,7 @@ def clear_thumbs():
 
 def sync_thumbs():
     os.makedirs(THUMB_DIR, exist_ok=True)
-    if not sys.stdin.isatty():
+    if "--stdin" in sys.argv[1:] and not sys.stdin.isatty():
         raw = sys.stdin.read()
     else:
         raw = ""

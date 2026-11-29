@@ -448,6 +448,7 @@ def scan_start(duration=20):
         ["bluetoothctl", "--timeout", str(duration), "scan", "on"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     with open(PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(proc.pid))
@@ -459,7 +460,11 @@ def scan_stop():
         try:
             with open(PID_FILE, "r", encoding="utf-8") as f:
                 pid = int(f.read().strip())
-            os.kill(pid, signal.SIGTERM)
+            comm_path = f"/proc/{pid}/comm"
+            if os.path.exists(comm_path):
+                with open(comm_path, "r", encoding="utf-8") as cf:
+                    if cf.read().strip() == "bluetoothctl":
+                        os.kill(pid, signal.SIGTERM)
         except Exception:
             pass
         try:

@@ -1,0 +1,2242 @@
+#!/usr/bin/env python3
+"""
+arch-build-exam — Comprehensive, objective Arch Linux + Hyprland + Quickshell
+build auditor and scoring exam.
+
+Evaluates 7 categories (42 checks, 100 points total):
+  SYS  (15 pts) — System & Boot Health
+  PKG  (15 pts) — Arch Package Hygiene & Maintenance
+  SEC  (20 pts) — Security & Kernel Hardening
+  PERF (15 pts) — Performance, Memory & Network Stack
+  PWR  (10 pts) — Laptop Power & Hybrid GPU Efficiency
+  DESK (15 pts) — Wayland, Hyprland & Quickshell Desktop Engineering
+  OPS  (10 pts) — Reproducibility, Backups & Dotfiles Quality
+
+Read-only: never modifies system files or services.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import filecmp
+import glob
+import json
+import os
+import platform
+import py_compile
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+
+CATEGORIES: Dict[str, Tuple[str, float]] = {
+    "SYS": ("System & Boot Health", 15.0),
+    "PKG": ("Arch Package Hygiene & Maintenance", 15.0),
+    "SEC": ("Security & Kernel Hardening", 20.0),
+    "PERF": ("Performance, Memory & Network Stack", 15.0),
+    "PWR": ("Laptop Power & Hybrid GPU Efficiency", 10.0),
+    "DESK": ("Wayland, Hyprland & Quickshell Desktop", 15.0),
+    "OPS": ("Reproducibility, Backups & Dotfiles Quality", 10.0),
+}
+
+
+@dataclasses.dataclass
+class CheckResult:
+    id: str
+    category: str
+    title: str
+    weight: float
+    status: str  # PASS, WARN, FAIL, SKIP
+    score: float
+    evidence: str
+    remediation: str = ""
+
+
+class ExamContext:
+    def __init__(self, dotfiles_dir: Path, config_dir: Optional[Path] = None) -> None:
+        self.home = Path.home()
+        self.dotfiles = dotfiles_dir
+        self.live_config_dir = config_dir or Path(
+            os.environ.get("XDG_CONFIG_HOME", str(self.home / ".config"))
+        )
+        self.live_config_accessible = (
+            (self.live_config_dir / "hypr").is_dir()
+            or (self.live_config_dir / "quickshell").is_dir()
+        )
+        if self.live_config_accessible:
+            self.config_dir = self.live_config_dir
+            self.config_source = str(self.live_config_dir)
+        elif (self.dotfiles / "config").is_dir():
+            self.config_dir = self.dotfiles / "config"
+            self.config_source = f"{self.dotfiles / 'config'} (snapshot fallback; live ~/.config masked)"
+        else:
+            self.config_dir = self.live_config_dir
+            self.config_source = str(self.live_config_dir)
+
+        self.local_bin = self.home / ".local" / "bin"
+        self.systemd_available = self._detect_systemd()
+        self.is_laptop = self._detect_laptop()
+        self._pkg_all: Optional[Set[str]] = None
+        self._pkg_explicit_repo: Optional[Set[str]] = None
+        self._pkg_explicit_aur: Optional[Set[str]] = None
+        self._pkg_orphans: Optional[List[str]] = None
+        self._static_sysctls: Optional[Dict[str, str]] = None
+
+    def run(self, cmd: Sequence[str], timeout: int = 8) -> Tuple[int, str, str]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except FileNotFoundError:
+            return 127, "", f"command not found: {cmd[0]}"
+        except subprocess.TimeoutExpired:
+            return 124, "", f"timed out after {timeout}s"
+        except Exception as exc:
+            return 1, "", str(exc)
+
+    def _detect_systemd(self) -> bool:
+        if not Path("/run/systemd/system").is_dir():
+            return False
+        rc, _, err = self.run(["systemctl", "--version"], timeout=4)
+        if rc != 0:
+            return False
+        rc2, _, err2 = self.run(["systemctl", "is-system-running"], timeout=4)
+        if "not been booted with systemd" in err2 or "Host is down" in err2:
+            return False
+        return rc2 in (0, 1)  # 1 can mean "degraded" which still means systemd is live
+
+    def _detect_laptop(self) -> bool:
+        bats = glob.glob("/sys/class/power_supply/BAT*")
+        if bats:
+            return True
+        chassis = self.read_text(Path("/sys/class/dmi/id/chassis_type"))
+        if chassis and chassis.strip() in {"8", "9", "10", "11", "14", "31", "32"}:
+            return True
+        return False
+
+    def read_text(self, path: Path) -> Optional[str]:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def _load_static_sysctls(self) -> Dict[str, str]:
+        if self._static_sysctls is not None:
+            return self._static_sysctls
+        data: Dict[str, str] = {}
+        files: List[Path] = []
+        for base in [Path("/usr/lib/sysctl.d"), Path("/etc/sysctl.d")]:
+            if base.is_dir():
+                files.extend(sorted(base.glob("*.conf")))
+        if Path("/etc/sysctl.conf").is_file():
+            files.append(Path("/etc/sysctl.conf"))
+        for f in files:
+            txt = self.read_text(f)
+            if not txt:
+                continue
+            for raw in txt.splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip()
+        self._static_sysctls = data
+        return data
+
+    def read_sysctl(self, key: str) -> Tuple[Optional[str], str]:
+        proc_path = Path("/proc/sys") / Path(*key.split("."))
+        val = self.read_text(proc_path)
+        if val is not None:
+            return val.strip(), "live"
+        static = self._load_static_sysctls()
+        if key in static:
+            return static[key], "static"
+        return None, "missing"
+
+    def pkg_all(self) -> Set[str]:
+        if self._pkg_all is None:
+            rc, out, _ = self.run(["pacman", "-Qq"])
+            self._pkg_all = set(out.splitlines()) if rc == 0 and out else set()
+        return self._pkg_all
+
+    def pkg_explicit_repo(self) -> Set[str]:
+        if self._pkg_explicit_repo is None:
+            rc, out, _ = self.run(["pacman", "-Qqen"])
+            self._pkg_explicit_repo = set(out.splitlines()) if rc == 0 and out else set()
+        return self._pkg_explicit_repo
+
+    def pkg_explicit_aur(self) -> Set[str]:
+        if self._pkg_explicit_aur is None:
+            rc, out, _ = self.run(["pacman", "-Qqem"])
+            self._pkg_explicit_aur = set(out.splitlines()) if rc == 0 and out else set()
+        return self._pkg_explicit_aur
+
+    def pkg_orphans(self) -> List[str]:
+        if self._pkg_orphans is None:
+            rc, out, _ = self.run(["pacman", "-Qdtq"])
+            self._pkg_orphans = out.splitlines() if rc == 0 and out else []
+        return self._pkg_orphans
+
+    def unit_enabled(self, unit: str, user: bool = False) -> Optional[str]:
+        if not self.systemd_available:
+            return None
+        cmd = ["systemctl"]
+        if user:
+            cmd.append("--user")
+        cmd.extend(["is-enabled", unit])
+        rc, out, err = self.run(cmd)
+        if "Failed to connect" in err or "not been booted" in err:
+            return None
+        return out.splitlines()[0].strip() if out else ("enabled" if rc == 0 else "disabled")
+
+    def unit_active(self, unit: str, user: bool = False) -> Optional[str]:
+        if not self.systemd_available:
+            return None
+        cmd = ["systemctl"]
+        if user:
+            cmd.append("--user")
+        cmd.extend(["is-active", unit])
+        rc, out, err = self.run(cmd)
+        if "Failed to connect" in err or "not been booted" in err:
+            return None
+        return out.splitlines()[0].strip() if out else ("active" if rc == 0 else "inactive")
+
+
+def make_result(
+    cid: str,
+    cat: str,
+    title: str,
+    weight: float,
+    status: str,
+    evidence: str,
+    remediation: str = "",
+    warn_ratio: float = 0.5,
+) -> CheckResult:
+    if status == "PASS":
+        score = weight
+    elif status == "WARN":
+        score = round(weight * warn_ratio, 2)
+    else:
+        score = 0.0
+    return CheckResult(
+        id=cid,
+        category=cat,
+        title=title,
+        weight=weight,
+        status=status,
+        score=score,
+        evidence=evidence,
+        remediation=remediation if status in ("WARN", "FAIL") else "",
+    )
+
+
+# =============================================================================
+# 1. SYSTEM & BOOT HEALTH (SYS — 15 pts)
+# =============================================================================
+
+def check_sys_failed_units(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-01", "SYS", "Failed systemd units", 2.5
+    if not ctx.systemd_available:
+        return make_result(cid, cat, title, w, "SKIP", "systemd bus unavailable in current environment")
+    rc, out, err = ctx.run(["systemctl", "--failed", "--no-legend", "--plain"])
+    if rc != 0:
+        return make_result(cid, cat, title, w, "SKIP", f"systemctl error: {err}")
+    sys_failed = [ln.split()[0] for ln in out.splitlines() if ln.strip()]
+    rc_u, out_u, err_u = ctx.run(["systemctl", "--user", "--failed", "--no-legend", "--plain"])
+    user_failed = (
+        [ln.split()[0] for ln in out_u.splitlines() if ln.strip()]
+        if rc_u == 0
+        else []
+    )
+    total = sys_failed + [f"user:{u}" for u in user_failed]
+    if not total:
+        extra = "" if rc_u == 0 else " (user bus skipped)"
+        return make_result(cid, cat, title, w, "PASS", f"0 failed system/user units{extra}")
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        f"{len(total)} failed unit(s): {', '.join(total[:6])}",
+        "Inspect failed units with `systemctl status <unit>` and `journalctl -xeu <unit>`.",
+    )
+
+
+def check_sys_boot_errors(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-02", "SYS", "Current boot journal errors (priority <= err)", 2.5
+    if not ctx.systemd_available:
+        return make_result(cid, cat, title, w, "SKIP", "systemd journal unavailable in current environment")
+    rc, out, err = ctx.run(["journalctl", "-p", "err", "-b", "--no-pager", "-q"])
+    if rc != 0:
+        return make_result(cid, cat, title, w, "SKIP", f"journalctl unreadable: {err}")
+    raw_lines = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.rstrip().endswith("kernel:")]
+    acpi_lines = [
+        ln for ln in raw_lines
+        if "ACPI BIOS Error" in ln or "ACPI Error:" in ln
+    ]
+    os_lines = [ln for ln in raw_lines if ln not in acpi_lines]
+    os_count = len(os_lines)
+    acpi_note = f" (+{len(acpi_lines)} BIOS ACPI DSDT firmware lines)" if acpi_lines else ""
+    if os_count == 0:
+        return make_result(cid, cat, title, w, "PASS", f"0 OS/driver/service errors on current boot{acpi_note}")
+    sample = os_lines[0][:110]
+    if os_count <= 5:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            f"{os_count} OS/driver error(s){acpi_note} (first: {sample})",
+            "Review with `journalctl -p err -b` to investigate recurring driver or service errors.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        f"{os_count} OS/driver errors{acpi_note} (first: {sample})",
+        "Run `journalctl -p err -b` and resolve repeated driver or service errors.",
+    )
+
+
+def check_sys_boot_time(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-03", "SYS", "System boot speed (systemd-analyze)", 2.0
+    if not ctx.systemd_available:
+        return make_result(cid, cat, title, w, "SKIP", "systemd-analyze unavailable in current environment")
+    rc, out, err = ctx.run(["systemd-analyze"])
+    if rc != 0 or not out:
+        return make_result(cid, cat, title, w, "SKIP", f"systemd-analyze failed: {err or out}")
+    first = out.splitlines()[0]
+    # Parse userspace/total boot time (exclude firmware if present: focus on kernel + userspace)
+    m_total = re.search(r"=\s*(?:(\d+)min\s*)?([0-9.]+)s", first)
+    m_ku = re.findall(r"(?:(\d+)min\s*)?([0-9.]+)s\s*\((kernel|initrd|userspace)\)", first)
+    if m_ku:
+        os_secs = sum((int(mn or 0) * 60 + float(sc)) for mn, sc, _ in m_ku)
+        label = f"OS boot (kernel+initrd+userspace) = {os_secs:.2f}s | {first}"
+    elif m_total:
+        os_secs = int(m_total.group(1) or 0) * 60 + float(m_total.group(2))
+        label = first
+    else:
+        return make_result(cid, cat, title, w, "WARN", f"Could not parse boot time: {first}")
+    if os_secs <= 15.0:
+        return make_result(cid, cat, title, w, "PASS", label)
+    if os_secs <= 30.0:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            label,
+            "Inspect slow boot units with `systemd-analyze blame` and `systemd-analyze critical-chain`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        label,
+        "Run `systemd-analyze blame` and disable blocking network-wait or slow services.",
+    )
+
+
+def check_sys_microcode(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-04", "SYS", "CPU microcode package & initramfs hook", 2.0
+    cpuinfo = ctx.read_text(Path("/proc/cpuinfo")) or ""
+    vendor = "intel" if "GenuineIntel" in cpuinfo else ("amd" if "AuthenticAMD" in cpuinfo else "unknown")
+    pkgs = ctx.pkg_all()
+    needed = "intel-ucode" if vendor == "intel" else ("amd-ucode" if vendor == "amd" else None)
+    mkinit = ctx.read_text(Path("/etc/mkinitcpio.conf")) or ""
+    has_hook = bool(re.search(r"HOOKS=.*\bmicrocode\b", mkinit))
+    boot_img = Path(f"/boot/{needed}.img").exists() if needed else False
+
+    if needed is None:
+        return make_result(cid, cat, title, w, "SKIP", "Unknown CPU vendor in /proc/cpuinfo")
+    if needed in pkgs and (has_hook or boot_img):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "PASS",
+            f"{needed} installed; mkinitcpio microcode hook={'yes' if has_hook else 'no'}, /boot image={'yes' if boot_img else 'no'}",
+        )
+    if needed in pkgs:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            f"{needed} installed, but `microcode` hook not found in /etc/mkinitcpio.conf",
+            "Add `microcode` to HOOKS in /etc/mkinitcpio.conf and rebuild initramfs with `sudo mkinitcpio -P`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        f"{needed} is NOT installed for {vendor.upper()} CPU",
+        f"Install microcode with `sudo pacman -S {needed}` and rebuild initramfs/bootloader.",
+    )
+
+
+def check_sys_disk_and_trim(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-05", "SYS", "Root filesystem headroom & SSD TRIM", 2.0
+    usage = shutil.disk_usage("/")
+    free_pct = (usage.free / usage.total) * 100.0
+    free_gb = usage.free / (1024**3)
+    total_gb = usage.total / (1024**3)
+    ssd_present = any(
+        (ctx.read_text(Path(p)) or "").strip() == "0"
+        for p in glob.glob("/sys/block/*/queue/rotational")
+    )
+    fstrim = ctx.unit_enabled("fstrim.timer") if ssd_present else "n/a"
+    issues = []
+    if free_pct < 10.0:
+        issues.append(f"critically low disk space ({free_pct:.1f}%)")
+    elif free_pct < 20.0:
+        issues.append(f"moderate disk headroom ({free_pct:.1f}%)")
+    if ssd_present and fstrim not in (None, "enabled", "n/a"):
+        issues.append(f"fstrim.timer is {fstrim}")
+    ev = f"/ free: {free_gb:.1f}/{total_gb:.1f} GiB ({free_pct:.1f}%); SSD={ssd_present}; fstrim.timer={fstrim or 'unchecked'}"
+    if not issues:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    status = "FAIL" if free_pct < 10.0 else "WARN"
+    rem = []
+    if free_pct < 20.0:
+        rem.append("Free disk space (clean pacman cache with `paccache -r` and journal with `journalctl --vacuum-size=200M`)")
+    if ssd_present and fstrim not in (None, "enabled", "n/a"):
+        rem.append("Enable periodic TRIM: `sudo systemctl enable --now fstrim.timer`")
+    return make_result(cid, cat, title, w, status, ev, "; ".join(rem))
+
+
+def check_sys_kernel_resilience(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-06", "SYS", "Kernel & fallback boot resilience", 2.0
+    pkgs = ctx.pkg_all()
+    kernels = [k for k in ("linux", "linux-lts", "linux-zen", "linux-hardened", "linux-cachyos") if k in pkgs]
+    presets = sorted(Path("/etc/mkinitcpio.d").glob("*.preset")) if Path("/etc/mkinitcpio.d").is_dir() else []
+    has_fallback = False
+    has_uki = False
+    for p in presets:
+        txt = ctx.read_text(p) or ""
+        if re.search(r"PRESETS=\([^)]*fallback", txt):
+            has_fallback = True
+        if re.search(r"^\s*\w*_uki=", txt, re.MULTILINE):
+            has_uki = True
+    ev = f"kernels={kernels}; fallback_preset={has_fallback}; uki={has_uki}"
+    if len(kernels) >= 2 and has_fallback:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if (len(kernels) >= 1 and has_fallback) or len(kernels) >= 2:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN" if len(kernels) == 1 else "PASS",
+            ev,
+            "Consider keeping a secondary kernel (e.g., `linux` alongside `linux-lts`) or a fallback initramfs/UKI entry for recovery."
+            if len(kernels) == 1
+            else "",
+            warn_ratio=0.75,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Enable a fallback initramfs preset in `/etc/mkinitcpio.d/*.preset` and/or install a backup kernel (`linux-lts`).",
+    )
+
+
+def check_sys_oom_and_timeouts(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SYS-07", "SYS", "OOM protection & shutdown timeout tuning", 2.0
+    oomd_enabled = ctx.unit_enabled("systemd-oomd.service")
+    oomd_conf = list(Path("/etc/systemd/oomd.conf.d").glob("*.conf")) if Path("/etc/systemd/oomd.conf.d").is_dir() else []
+    timeout_configured = False
+    for p in list(Path("/etc/systemd/system.conf.d").glob("*.conf")) + [Path("/etc/systemd/system.conf")]:
+        txt = ctx.read_text(p) or ""
+        if re.search(r"^\s*DefaultTimeoutStopSec\s*=", txt, re.MULTILINE):
+            timeout_configured = True
+            break
+    ev = f"systemd-oomd={oomd_enabled or ('configured' if oomd_conf else 'unknown')}, oomd_dropins={len(oomd_conf)}, stop_timeout_tuned={timeout_configured}"
+    oom_ok = (oomd_enabled == "enabled") or (oomd_enabled is None and bool(oomd_conf))
+    if oom_ok and timeout_configured:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if oom_ok or timeout_configured:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Ensure `systemd-oomd.service` is enabled and `DefaultTimeoutStopSec=15s` is set in `/etc/systemd/system.conf.d/`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Enable `systemd-oomd` and configure shorter shutdown timeouts in `/etc/systemd/system.conf.d/timeout.conf`.",
+    )
+
+
+# =============================================================================
+# 2. ARCH PACKAGE HYGIENE & MAINTENANCE (PKG — 15 pts)
+# =============================================================================
+
+def check_pkg_orphans(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-01", "PKG", "Orphaned packages (`pacman -Qdtq`)", 2.5
+    orphans = ctx.pkg_orphans()
+    n = len(orphans)
+    if n == 0:
+        return make_result(cid, cat, title, w, "PASS", "0 orphaned packages")
+    sample = ", ".join(orphans[:6]) + ("..." if n > 6 else "")
+    status = "WARN" if n <= 5 else "FAIL"
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        status,
+        f"{n} orphan package(s): {sample}",
+        "Review and remove unused orphans with `sudo pacman -Rns $(pacman -Qdtq)`.",
+    )
+
+
+def check_pkg_pacnew(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-02", "PKG", "Unmerged .pacnew / .pacsave files in /etc", 2.5
+    found: List[str] = []
+    for root, _, files in os.walk("/etc"):
+        for fn in files:
+            if fn.endswith((".pacnew", ".pacsave")):
+                found.append(os.path.join(root, fn))
+    if not found:
+        return make_result(cid, cat, title, w, "PASS", "0 .pacnew/.pacsave files in /etc")
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL" if len(found) > 2 else "WARN",
+        f"{len(found)} unmerged file(s): {', '.join(found[:5])}",
+        "Merge configuration changes with `sudo DIFFPROG='nvim -d' pacdiff`.",
+    )
+
+
+def check_pkg_pacman_conf(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-03", "PKG", "Pacman config best practices", 2.0
+    txt = ctx.read_text(Path("/etc/pacman.conf")) or ""
+    active_lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    joined = "\n".join(active_lines)
+    checks = {
+        "Color": bool(re.search(r"^Color$", joined, re.MULTILINE)),
+        "CheckSpace": bool(re.search(r"^CheckSpace$", joined, re.MULTILINE)),
+        "ParallelDownloads": bool(re.search(r"^ParallelDownloads\s*=\s*\d+", joined, re.MULTILINE)),
+        "SigLevel=Required": bool(re.search(r"^SigLevel\s*=.*Required", joined, re.MULTILINE)),
+        "DownloadUser": bool(re.search(r"^DownloadUser\s*=", joined, re.MULTILINE)),
+    }
+    missing = [k for k, v in checks.items() if not v]
+    if not missing:
+        return make_result(cid, cat, title, w, "PASS", "All 5 checks enabled: " + ", ".join(checks.keys()))
+    status = "FAIL" if "SigLevel=Required" in missing else "WARN"
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        status,
+        f"Missing in /etc/pacman.conf: {', '.join(missing)}",
+        "Enable the missing options under `[options]` in `/etc/pacman.conf`.",
+    )
+
+
+def check_pkg_cache(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-04", "PKG", "Pacman cache hygiene & paccache.timer", 2.0
+    cache_dir = Path("/var/cache/pacman/pkg")
+    total_bytes = 0
+    file_count = 0
+    if cache_dir.is_dir():
+        for entry in cache_dir.iterdir():
+            if entry.is_file():
+                try:
+                    total_bytes += entry.stat().st_size
+                    file_count += 1
+                except OSError:
+                    pass
+    size_gb = total_bytes / (1024**3)
+    timer = ctx.unit_enabled("paccache.timer")
+    has_contrib = "pacman-contrib" in ctx.pkg_all()
+    ev = f"cache={size_gb:.2f} GiB ({file_count} pkgs); pacman-contrib={has_contrib}; paccache.timer={timer or 'unchecked'}"
+    if has_contrib and (timer in ("enabled", None)) and size_gb < 4.0:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if size_gb < 8.0 and has_contrib:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Enable automatic cache pruning (`sudo systemctl enable --now paccache.timer`) and run `sudo paccache -r`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install `pacman-contrib`, enable `paccache.timer`, and clean old packages with `sudo paccache -r`.",
+    )
+
+
+def check_pkg_reflector(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-05", "PKG", "Mirrorlist automation (reflector)", 2.0
+    has_ref = "reflector" in ctx.pkg_all()
+    conf = Path("/etc/xdg/reflector/reflector.conf").is_file()
+    timer = ctx.unit_enabled("reflector.timer")
+    ev = f"reflector={has_ref}; reflector.conf={conf}; reflector.timer={timer or 'unchecked'}"
+    if has_ref and conf and timer in ("enabled", None):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_ref and conf:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Enable periodic mirror refreshes: `sudo systemctl enable --now reflector.timer`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install `reflector`, configure `/etc/xdg/reflector/reflector.conf`, and enable `reflector.timer`.",
+    )
+
+
+def check_pkg_aur_footprint(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-06", "PKG", "AUR / foreign package surface area", 2.0
+    aur = sorted(ctx.pkg_explicit_aur())
+    n = len(aur)
+    ev = f"{n} foreign/AUR package(s): {', '.join(aur[:8])}" + ("..." if n > 8 else "")
+    if n <= 15:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if n <= 35:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Audit AUR packages periodically (`pacman -Qm`) and replace with official repo packages where possible.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Large AUR surface increases breakage/supply-chain risk; prune unused foreign packages.",
+    )
+
+
+def check_pkg_cve_and_firmware(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PKG-07", "PKG", "Vulnerability & firmware audit tooling (arch-audit / fwupd)", 2.0
+    pkgs = ctx.pkg_all()
+    has_audit = "arch-audit" in pkgs
+    has_fwupd = "fwupd" in pkgs
+    audit_note = ""
+    cve_fail = False
+    if has_audit:
+        rc, out, err = ctx.run(["arch-audit", "-q"], timeout=10)
+        if rc == 0:
+            vulns = [ln for ln in out.splitlines() if ln.strip()]
+            audit_note = f" ({len(vulns)} vulnerable pkg(s))"
+            if vulns:
+                cve_fail = True
+        else:
+            audit_note = " (offline/unavailable)"
+    ev = f"arch-audit={has_audit}{audit_note}; fwupd={has_fwupd}"
+    if has_audit and has_fwupd and not cve_fail:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if (has_audit or has_fwupd) and not cve_fail:
+        missing = "fwupd" if not has_fwupd else "arch-audit"
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            f"Install `{missing}` (`sudo pacman -S {missing}`) for automated CVE / UEFI firmware checks.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install `arch-audit` and `fwupd` (`sudo pacman -S arch-audit fwupd`), then run `arch-audit` and `fwupdmgr get-updates`.",
+    )
+
+
+# =============================================================================
+# 3. SECURITY & KERNEL HARDENING (SEC — 20 pts)
+# =============================================================================
+
+def check_sec_firewall(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-01", "SEC", "Host firewall active with default-drop inbound", 3.0
+    active_fw = None
+    nft_loaded_oneshot = False
+    nft_enabled_only = False
+
+    for svc in ("ufw.service", "firewalld.service"):
+        if ctx.unit_active(svc) == "active":
+            active_fw = svc
+            break
+
+    if not active_fw and ctx.systemd_available:
+        rc, out, _ = ctx.run([
+            "systemctl", "show",
+            "-p", "UnitFileState", "-p", "ActiveState", "-p", "Result",
+            "-p", "ExecMainStatus", "-p", "ExecMainStartTimestamp",
+            "nftables.service",
+        ])
+        if rc == 0 and out:
+            props = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+            u_state = props.get("UnitFileState", "")
+            a_state = props.get("ActiveState", "")
+            res = props.get("Result", "")
+            ex_code = props.get("ExecMainStatus", "")
+            ran_at = props.get("ExecMainStartTimestamp", "").strip()
+            if a_state == "active":
+                active_fw = "nftables.service"
+            elif ran_at and res == "success" and ex_code == "0":
+                active_fw = "nftables.service"
+                nft_loaded_oneshot = True
+            elif u_state == "enabled":
+                nft_enabled_only = True
+
+    nft_txt = ctx.read_text(Path("/etc/nftables.conf")) or ""
+    has_input_drop = bool(re.search(r"chain\s+input\s*\{[^}]*policy\s+drop", nft_txt, re.DOTALL))
+    has_fwd_drop = bool(re.search(r"chain\s+forward\s*\{[^}]*policy\s+drop", nft_txt, re.DOTALL))
+
+    if active_fw == "nftables.service" and has_input_drop and has_fwd_drop:
+        mode = "loaded (oneshot succeeded this boot)" if nft_loaded_oneshot else "active"
+        return make_result(cid, cat, title, w, "PASS", f"nftables.service {mode}; input & forward chains default-drop")
+    if active_fw in ("ufw.service", "firewalld.service"):
+        return make_result(cid, cat, title, w, "PASS", f"{active_fw} is active")
+    if not ctx.systemd_available and has_input_drop and has_fwd_drop:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            "/etc/nftables.conf has default-drop input/forward (live service status unchecked in sandbox)",
+            "Verify live status on host with `systemctl status nftables`.",
+            warn_ratio=0.75,
+        )
+    if nft_enabled_only and has_input_drop:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            "nftables.service is enabled for boot with default-drop policy, but has not run yet in this boot",
+            "Load rules now with `sudo systemctl start nftables.service`.",
+            warn_ratio=0.6,
+        )
+    if has_input_drop:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            f"/etc/nftables.conf configured, but active firewall={active_fw or 'none'}",
+            "Enable and start firewall: `sudo systemctl enable --now nftables.service`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        f"No active default-drop firewall detected (active={active_fw or 'none'})",
+        "Configure `/etc/nftables.conf` with default-drop inbound policy and run `sudo systemctl enable --now nftables`.",
+    )
+
+
+def check_sec_listening_ports(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-02", "SEC", "Non-loopback listening network ports", 2.5
+    if not ctx.systemd_available:
+        return make_result(cid, cat, title, w, "SKIP", "Host network namespace not visible in current environment")
+    rc, out, err = ctx.run(["ss", "-H", "-tuln"])
+    if rc != 0:
+        return make_result(cid, cat, title, w, "SKIP", f"ss failed: {err}")
+    exposed: List[str] = []
+    dhcp_clients: List[str] = []
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) < 5:
+            continue
+        proto, state, local = parts[0], parts[1], parts[4]
+        if proto.startswith("tcp") and state != "LISTEN":
+            continue
+        host_part = local.rsplit(":", 1)[0].strip("[]").split("%")[0]
+        port_part = local.rsplit(":", 1)[-1]
+        if host_part in ("127.0.0.1", "::1") or host_part.startswith("127."):
+            continue
+        # Standard DHCPv4/DHCPv6 client sockets are not inbound server listeners
+        if proto.startswith("udp") and (
+            port_part == "68" or (port_part == "546" and host_part.lower().startswith("fe80:"))
+        ):
+            dhcp_clients.append(f"{proto}:{local}")
+            continue
+        exposed.append(f"{proto}:{local}")
+    dhcp_note = f" (ignored {len(dhcp_clients)} standard DHCP client socket)" if dhcp_clients else ""
+    if not exposed:
+        return make_result(cid, cat, title, w, "PASS", f"0 non-loopback server listening sockets{dhcp_note}")
+    status = "WARN" if len(exposed) <= 2 else "FAIL"
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        status,
+        f"{len(exposed)} exposed socket(s): {', '.join(exposed[:6])}{dhcp_note}",
+        "Inspect owning processes with `sudo ss -tulnp` and bind local-only services to 127.0.0.1.",
+    )
+
+
+def check_sec_kernel_sysctls(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-03", "SEC", "Kernel runtime hardening sysctls (8 knobs)", 3.0
+    knobs = [
+        ("kernel.kptr_restrict", lambda v: int(v) >= 1, "1 or 2"),
+        ("kernel.dmesg_restrict", lambda v: int(v) == 1, "1"),
+        ("kernel.yama.ptrace_scope", lambda v: int(v) >= 1, ">=1"),
+        ("kernel.unprivileged_bpf_disabled", lambda v: int(v) >= 1, "1"),
+        ("fs.protected_hardlinks", lambda v: int(v) == 1, "1"),
+        ("fs.protected_symlinks", lambda v: int(v) == 1, "1"),
+        ("fs.protected_fifos", lambda v: int(v) >= 1, ">=1"),
+        ("fs.protected_regular", lambda v: int(v) >= 1, ">=1"),
+    ]
+    passed = []
+    failed = []
+    for k, pred, want in knobs:
+        val, src = ctx.read_sysctl(k)
+        ok = False
+        if val is not None:
+            try:
+                ok = pred(val)
+            except ValueError:
+                ok = False
+        if ok:
+            passed.append(f"{k}={val}")
+        else:
+            failed.append(f"{k}={val if val is not None else 'unset'} (want {want})")
+    ratio = len(passed) / len(knobs)
+    ev = f"{len(passed)}/{len(knobs)} hardened" + (f"; gaps: {', '.join(failed)}" if failed else "")
+    if not failed:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if ratio >= 0.6:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Add missing hardening parameters (e.g., `kernel.dmesg_restrict = 1`, `kernel.unprivileged_bpf_disabled = 1`, `kernel.kptr_restrict = 2`) to `/etc/sysctl.d/99-hardening.conf` and run `sudo sysctl --system`.",
+            warn_ratio=ratio,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Create `/etc/sysctl.d/99-hardening.conf` with recommended kernel/fs sysctls and apply via `sudo sysctl --system`.",
+    )
+
+
+def check_sec_net_sysctls(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-04", "SEC", "Network stack hardening sysctls (5 knobs)", 2.5
+    knobs = [
+        ("net.ipv4.conf.all.rp_filter", lambda v: int(v) >= 1, "1"),
+        ("net.ipv4.conf.default.rp_filter", lambda v: int(v) >= 1, "1"),
+        ("net.ipv4.tcp_syncookies", lambda v: int(v) == 1, "1"),
+        ("net.ipv4.conf.all.accept_redirects", lambda v: int(v) == 0, "0"),
+        ("net.ipv4.conf.all.send_redirects", lambda v: int(v) == 0, "0"),
+    ]
+    passed = 0
+    failed = []
+    for k, pred, want in knobs:
+        val, _ = ctx.read_sysctl(k)
+        ok = False
+        if val is not None:
+            try:
+                ok = pred(val)
+            except ValueError:
+                ok = False
+        if ok:
+            passed += 1
+        else:
+            failed.append(f"{k}={val if val is not None else 'unset'} (want {want})")
+    ratio = passed / len(knobs)
+    ev = f"{passed}/{len(knobs)} hardened" + (f"; gaps: {', '.join(failed)}" if failed else "")
+    if not failed:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if ratio >= 0.6:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Disable ICMP redirects (`net.ipv4.conf.all.accept_redirects = 0`, `send_redirects = 0`, `net.ipv6.conf.all.accept_redirects = 0`) in `/etc/sysctl.d/`.",
+            warn_ratio=ratio,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Harden network stack sysctls (`rp_filter`, `tcp_syncookies`, disable ICMP redirects) in `/etc/sysctl.d/`.",
+    )
+
+
+def check_sec_ssh_and_accounts(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-05", "SEC", "Account permissions & SSH daemon posture", 2.5
+    issues = []
+    # UID 0 check
+    passwd_txt = ctx.read_text(Path("/etc/passwd")) or ""
+    uid0 = [ln.split(":")[0] for ln in passwd_txt.splitlines() if len(ln.split(":")) >= 3 and ln.split(":")[2] == "0"]
+    if uid0 != ["root"]:
+        issues.append(f"unexpected UID 0 accounts: {uid0}")
+    # /etc/shadow permissions
+    try:
+        sh_mode = stat.S_IMODE(Path("/etc/shadow").stat().st_mode)
+        if sh_mode & 0o077 not in (0, 0o040):
+            issues.append(f"/etc/shadow mode {oct(sh_mode)} too permissive")
+    except OSError:
+        sh_mode = None
+    # SSH daemon
+    sshd_active = ctx.unit_active("sshd.service")
+    sshd_enabled = ctx.unit_enabled("sshd.service")
+    ssh_note = f"sshd={sshd_active or 'unchecked'}/{sshd_enabled or 'unchecked'}"
+    if sshd_active == "active" or sshd_enabled == "enabled":
+        cfg = (ctx.read_text(Path("/etc/ssh/sshd_config")) or "")
+        for p in sorted(Path("/etc/ssh/sshd_config.d").glob("*.conf")) if Path("/etc/ssh/sshd_config.d").is_dir() else []:
+            cfg += "\n" + (ctx.read_text(p) or "")
+        if not re.search(r"^\s*PermitRootLogin\s+no\b", cfg, re.MULTILINE):
+            issues.append("sshd active without `PermitRootLogin no`")
+        if not re.search(r"^\s*PasswordAuthentication\s+no\b", cfg, re.MULTILINE):
+            issues.append("sshd active without `PasswordAuthentication no`")
+    ev = f"uid0={uid0}; shadow={oct(sh_mode) if sh_mode is not None else 'unreadable'}; {ssh_note}"
+    if not issues:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL" if any("UID 0" in i or "shadow" in i for i in issues) else "WARN",
+        f"{ev}; issues: {'; '.join(issues)}",
+        "Disable `sshd.service` on laptops if unneeded, or enforce key-only non-root SSH in `/etc/ssh/sshd_config.d/`.",
+    )
+
+
+def check_sec_disk_and_boot(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-06", "SEC", "Full-disk encryption (LUKS) & Secure Boot", 2.5
+    rc, out, _ = ctx.run(["lsblk", "-ndo", "TYPE,FSTYPE"])
+    has_luks = ("crypt" in out.lower() or "crypto_luks" in out.lower()) if rc == 0 else False
+    # Secure Boot check via efivars
+    sb_state = "unknown"
+    sb_files = glob.glob("/sys/firmware/efi/efivars/SecureBoot-*")
+    if sb_files:
+        try:
+            raw = Path(sb_files[0]).read_bytes()
+            if len(raw) >= 5:
+                sb_state = "enabled" if raw[4] == 1 else "disabled"
+        except OSError:
+            pass
+    elif Path("/sys/firmware/efi").is_dir():
+        rc_b, out_b, _ = ctx.run(["bootctl", "status"])
+        if rc_b == 0:
+            m = re.search(r"Secure Boot:\s*(\w+)", out_b)
+            if m:
+                sb_state = m.group(1).lower()
+    ev = f"LUKS/dm-crypt={has_luks}; SecureBoot={sb_state}"
+    if has_luks and sb_state == "enabled":
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_luks or sb_state == "enabled":
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "For laptop physical security, combine LUKS root encryption with Secure Boot (`sbctl` with signed UKIs).",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Neither LUKS full-disk encryption nor Secure Boot is enabled; consider `sbctl` for UKI Secure Boot (and LUKS on next install/encrypted home).",
+    )
+
+
+def check_sec_screen_lock(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-07", "SEC", "Automatic screen lock & sleep-lock hygiene", 2.0
+    pkgs = ctx.pkg_all()
+    idle_txt = ctx.read_text(ctx.config_dir / "hypr" / "hypridle.conf") or ""
+    lock_txt = ctx.read_text(ctx.config_dir / "hypr" / "hyprlock.conf") or ""
+    has_pkgs = "hyprlock" in pkgs and "hypridle" in pkgs
+    has_before_sleep = "loginctl lock-session" in idle_txt or "hyprlock" in idle_txt
+    # Find lock timeout
+    lock_timeout = None
+    for block in re.findall(r"listener\s*\{([^}]+)\}", idle_txt, re.DOTALL):
+        if "lock-session" in block or "hyprlock" in block:
+            m = re.search(r"timeout\s*=\s*(\d+)", block)
+            if m:
+                lock_timeout = int(m.group(1))
+                break
+    ev = f"pkgs={has_pkgs}; hyprlock.conf={bool(lock_txt)}; lock_timeout={lock_timeout}s; before_sleep_lock={has_before_sleep}"
+    if has_pkgs and lock_txt and has_before_sleep and lock_timeout is not None and lock_timeout <= 600:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_pkgs and (lock_txt or has_before_sleep):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Configure `hypridle.conf` with a lock listener <= 600s and `before_sleep_cmd = loginctl lock-session`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install and configure `hyprlock` and `hypridle` so the session locks automatically when idle or sleeping.",
+    )
+
+
+def check_sec_polkit_and_permissions(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "SEC-08", "SEC", "Polkit agent & Hyprland permission enforcement", 2.0
+    hypr_cfg = (
+        ctx.read_text(ctx.config_dir / "hypr" / "hyprland.lua")
+        or ctx.read_text(ctx.config_dir / "hypr" / "hyprland.conf")
+        or ""
+    )
+    # Strip Lua (--) and Hyprland (#) comments
+    uncommented = "\n".join(
+        re.sub(r"--.*$", "", re.sub(r"#.*$", "", ln))
+        for ln in hypr_cfg.splitlines()
+    )
+    has_polkit = bool(re.search(r"(hyprpolkitagent|polkit-gnome|polkit-kde)", uncommented))
+    enforces_perms = bool(re.search(r"enforce_permissions\s*=\s*true", uncommented))
+    ev = f"polkit_autostart={has_polkit}; hyprland_enforce_permissions={enforces_perms}"
+    if has_polkit and enforces_perms:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_polkit:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Enable Hyprland's `ecosystem.enforce_permissions = true` with explicit allow-rules for `grim`, `xdg-desktop-portal-hyprland`, and `quickshell` to restrict unauthorized screencopy.",
+            warn_ratio=0.6,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Autostart `hyprpolkitagent` and enable Hyprland `enforce_permissions = true`.",
+    )
+
+
+# =============================================================================
+# 4. PERFORMANCE, MEMORY & NETWORK STACK (PERF — 15 pts)
+# =============================================================================
+
+def check_perf_zram(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-01", "PERF", "ZRAM compressed swap architecture", 3.0
+    swaps = ctx.read_text(Path("/proc/swaps")) or ""
+    zram_live = "/dev/zram" in swaps
+    zram_conf = ctx.read_text(Path("/etc/systemd/zram-generator.conf")) or ""
+    cmdline = ctx.read_text(Path("/proc/cmdline")) or ctx.read_text(Path("/etc/kernel/cmdline")) or ""
+    zswap_off = "zswap.enabled=0" in cmdline
+    pc_val, _ = ctx.read_sysctl("vm.page-cluster")
+    pc_zero = pc_val == "0"
+    ev = f"zram_live={zram_live}; zram_conf={bool(zram_conf)}; zswap_off={zswap_off}; vm.page-cluster={pc_val}"
+    if (zram_live or bool(zram_conf)) and zswap_off and pc_zero:
+        if zram_live:
+            return make_result(cid, cat, title, w, "PASS", ev)
+        return make_result(cid, cat, title, w, "WARN", ev + " (zram not active in /proc/swaps)", "Verify `systemd-zram-setup@zram0.service` is active.", warn_ratio=0.7)
+    if zram_live or bool(zram_conf):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Pair ZRAM with `zswap.enabled=0` on the kernel cmdline and `vm.page-cluster = 0` to avoid double compression and wasted readahead.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install `zram-generator` and configure `/etc/systemd/zram-generator.conf` with `zstd` compression.",
+    )
+
+
+def check_perf_tcp_bbr(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-02", "PERF", "TCP BBR congestion control & Fair Queueing", 2.5
+    cc, cc_src = ctx.read_sysctl("net.ipv4.tcp_congestion_control")
+    qd, qd_src = ctx.read_sysctl("net.core.default_qdisc")
+    ev = f"tcp_congestion_control={cc} ({cc_src}); default_qdisc={qd} ({qd_src})"
+    if cc == "bbr" and qd in ("fq", "fq_codel", "cake"):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if cc == "bbr" or qd in ("fq", "fq_codel", "cake"):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Set both `net.core.default_qdisc = fq` and `net.ipv4.tcp_congestion_control = bbr` in `/etc/sysctl.d/`.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Enable TCP BBR + FQ in `/etc/sysctl.d/` and load `tcp_bbr` via `/etc/modules-load.d/`.",
+    )
+
+
+def check_perf_memory_thp(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-03", "PERF", "Memory swappiness, dirty-page & THP tuning", 2.5
+    swp, _ = ctx.read_sysctl("vm.swappiness")
+    dr, _ = ctx.read_sysctl("vm.dirty_ratio")
+    dbr, _ = ctx.read_sysctl("vm.dirty_background_ratio")
+    thp_txt = ctx.read_text(Path("/sys/kernel/mm/transparent_hugepage/enabled")) or ""
+    thp_madvise = "[madvise]" in thp_txt
+    swaps = ctx.read_text(Path("/proc/swaps")) or ""
+    uses_zram = "/dev/zram" in swaps or Path("/etc/systemd/zram-generator.conf").is_file()
+    swp_ok = False
+    if swp is not None and swp.isdigit():
+        si = int(swp)
+        swp_ok = (100 <= si <= 200) if uses_zram else (1 <= si <= 30)
+    dirty_ok = (dr is not None and dr.isdigit() and int(dr) <= 20) and (
+        dbr is not None and dbr.isdigit() and int(dbr) <= 10
+    )
+    ev = f"swappiness={swp} (zram={uses_zram}); dirty={dbr}/{dr}; thp_madvise={thp_madvise}"
+    score_parts = sum([swp_ok, dirty_ok, thp_madvise])
+    if score_parts == 3:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if score_parts >= 1:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Tune `vm.swappiness` (150-180 for ZRAM), `vm.dirty_background_ratio=5`, `vm.dirty_ratio=15`, and `transparent_hugepage=madvise`.",
+            warn_ratio=score_parts / 3.0,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Add memory responsiveness sysctls and `transparent_hugepage=madvise` for low-latency desktop feel.",
+    )
+
+
+def check_perf_gpu_hwdec(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-04", "PERF", "Hardware video decode, Vulkan & MPV acceleration", 2.5
+    pkgs = ctx.pkg_all()
+    has_va = any(p in pkgs for p in ("intel-media-driver", "libva-intel-driver", "libva-mesa-driver"))
+    has_vk = any(p in pkgs for p in ("vulkan-intel", "vulkan-radeon", "nvidia-utils"))
+    mpv_txt = ctx.read_text(ctx.config_dir / "mpv" / "mpv.conf") or ""
+    mpv_hw = bool(re.search(r"^\s*hwdec\s*=", mpv_txt, re.MULTILINE))
+    mpv_gpu = bool(re.search(r"^\s*(vo\s*=\s*gpu|gpu-api\s*=\s*(vulkan|opengl))", mpv_txt, re.MULTILINE))
+    ev = f"vaapi_driver={has_va}; vulkan_driver={has_vk}; mpv_hwdec={mpv_hw}; mpv_gpu_api={mpv_gpu}"
+    if has_va and has_vk and mpv_hw and mpv_gpu:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_va and has_vk:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Configure `vo=gpu-next` and `hwdec=auto-safe` in `~/.config/mpv/mpv.conf` for zero-CPU video playback.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install VA-API (`intel-media-driver`/`libva-mesa-driver`) and Vulkan ICD drivers for hardware acceleration.",
+    )
+
+
+def check_perf_audio_stack(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-05", "PERF", "PipeWire + WirePlumber + RTKit audio stack", 2.5
+    pkgs = ctx.pkg_all()
+    needed = ["pipewire", "wireplumber", "pipewire-pulse", "rtkit"]
+    missing = [p for p in needed if p not in pkgs]
+    rtkit_active = ctx.unit_active("rtkit-daemon.service")
+    pw_active = ctx.unit_active("pipewire.service", user=True)
+    ev = f"missing_pkgs={missing or 'none'}; rtkit={rtkit_active or 'unchecked'}; pipewire_user={pw_active or 'unchecked'}"
+    if not missing and rtkit_active in ("active", None) and pw_active in ("active", None):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if not missing:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Ensure `rtkit-daemon.service` and user `pipewire`/`wireplumber` services are active.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        f"Install missing audio stack packages: `sudo pacman -S {' '.join(missing)}`.",
+    )
+
+
+def check_perf_thermal_scaling(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PERF-06", "PERF", "Thermal daemon, power profiles & NMI watchdog", 2.0
+    pkgs = ctx.pkg_all()
+    cpuinfo = ctx.read_text(Path("/proc/cpuinfo")) or ""
+    is_intel = "GenuineIntel" in cpuinfo
+    has_thermald = "thermald" in pkgs
+    thermald_active = ctx.unit_active("thermald.service") if is_intel else "n/a"
+    has_ppd = any(p in pkgs for p in ("power-profiles-daemon", "tlp", "auto-cpufreq"))
+    nmi, _ = ctx.read_sysctl("kernel.nmi_watchdog")
+    nmi_ok = (nmi == "0") or (not ctx.is_laptop)
+    ev = f"thermald={has_thermald}/{thermald_active or 'unchecked'}; power_mgr={has_ppd}; nmi_watchdog={nmi}"
+    ok_thermal = (not is_intel) or (has_thermald and thermald_active in ("active", None))
+    if ok_thermal and has_ppd and nmi_ok:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_ppd:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Enable `thermald.service` (Intel CPUs) and disable `kernel.nmi_watchdog = 0` on laptops for better thermals/C-states.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install and enable `power-profiles-daemon` (and `thermald` on Intel).",
+    )
+
+
+# =============================================================================
+# 5. LAPTOP POWER & HYBRID GPU EFFICIENCY (PWR — 10 pts)
+# =============================================================================
+
+def check_pwr_hybrid_gpu(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PWR-01", "PWR", "Hybrid GPU offload & NVIDIA D3cold sleep", 2.5
+    pci_devs = sorted(Path("/sys/bus/pci/devices").glob("*")) if Path("/sys/bus/pci/devices").is_dir() else []
+    nvidia_devs = []
+    igpu_devs = []
+    for d in pci_devs:
+        cls = (ctx.read_text(d / "class") or "").strip()
+        ven = (ctx.read_text(d / "vendor") or "").strip()
+        if cls.startswith(("0x0300", "0x0302")):  # VGA / 3D controller
+            if ven == "0x10de":
+                nvidia_devs.append(d)
+            elif ven in ("0x8086", "0x1002"):
+                igpu_devs.append(d)
+    if not (nvidia_devs and igpu_devs):
+        return make_result(cid, cat, title, w, "SKIP", "Not a hybrid Intel/AMD + NVIDIA system")
+
+    rt_status = (ctx.read_text(nvidia_devs[0] / "power" / "runtime_status") or "unknown").strip()
+    udev_pm = any(
+        "10de" in (ctx.read_text(p) or "").lower() and "power/control" in (ctx.read_text(p) or "")
+        for p in Path("/etc/udev/rules.d").glob("*.rules")
+    ) if Path("/etc/udev/rules.d").is_dir() else False
+    modprobe_pm = any(
+        "NVreg_DynamicPowerManagement" in (ctx.read_text(p) or "")
+        for p in Path("/etc/modprobe.d").glob("*.conf")
+    ) if Path("/etc/modprobe.d").is_dir() else False
+    hypr_cfg = (
+        ctx.read_text(ctx.config_dir / "hypr" / "hyprland.lua")
+        or ctx.read_text(ctx.config_dir / "hypr" / "hyprland.conf")
+        or ""
+    )
+    pinned_igpu = "AQ_DRM_DEVICES" in hypr_cfg
+    ev = f"nvidia_runtime_status={rt_status}; udev_pm={udev_pm}; modprobe_D3={modprobe_pm}; AQ_DRM_DEVICES={pinned_igpu}"
+    if udev_pm and modprobe_pm and pinned_igpu and rt_status == "suspended":
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if udev_pm and modprobe_pm and pinned_igpu:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "All D3cold configs are in place, though dGPU is currently active (check `nvtop` or `lsof /dev/nvidia*` if idle).",
+            warn_ratio=0.75,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Configure NVIDIA runtime PM udev rule, `NVreg_DynamicPowerManagement=0x02`, and pin Hyprland to iGPU via `AQ_DRM_DEVICES`.",
+    )
+
+
+def check_pwr_idle_pipeline(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PWR-02", "PWR", "Idle power pipeline (dim -> lock -> DPMS -> suspend)", 2.5
+    if not ctx.is_laptop:
+        return make_result(cid, cat, title, w, "SKIP", "Non-laptop system")
+    idle_txt = ctx.read_text(ctx.config_dir / "hypr" / "hypridle.conf") or ""
+    has_dim = "brightnessctl" in idle_txt
+    has_lock = "lock-session" in idle_txt or "hyprlock" in idle_txt
+    has_dpms = "dpms" in idle_txt.lower()
+    has_suspend = "systemctl suspend" in idle_txt
+    has_inhibit = "inhibit_sleep" in idle_txt
+    score_n = sum([has_dim, has_lock, has_dpms, has_suspend, has_inhibit])
+    ev = f"dim={has_dim}, lock={has_lock}, dpms={has_dpms}, suspend={has_suspend}, inhibit_sleep={has_inhibit}"
+    if score_n == 5:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if score_n >= 3:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Complete all stages in `hypridle.conf`: screen dim, lock, DPMS off, suspend, and `inhibit_sleep = 3`.",
+            warn_ratio=score_n / 5.0,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Configure full idle power management in `~/.config/hypr/hypridle.conf`.",
+    )
+
+
+def check_pwr_sleep_and_battery(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PWR-03", "PWR", "Sleep configuration & battery health", 2.5
+    if not ctx.is_laptop:
+        return make_result(cid, cat, title, w, "SKIP", "Non-laptop system")
+    sleep_dropins = list(Path("/etc/systemd/sleep.conf.d").glob("*.conf")) if Path("/etc/systemd/sleep.conf.d").is_dir() else []
+    mem_sleep = (ctx.read_text(Path("/sys/power/mem_sleep")) or "unknown").strip()
+    bats = sorted(Path("/sys/class/power_supply").glob("BAT*"))
+    health_pct = None
+    bat_note = "no battery sysfs"
+    if bats:
+        b = bats[0]
+        ef = ctx.read_text(b / "energy_full") or ctx.read_text(b / "charge_full")
+        ed = ctx.read_text(b / "energy_full_design") or ctx.read_text(b / "charge_full_design")
+        cap = (ctx.read_text(b / "capacity") or "?").strip()
+        if ef and ed and float(ed) > 0:
+            health_pct = (float(ef) / float(ed)) * 100.0
+            bat_note = f"{b.name}: health={health_pct:.1f}%, charge={cap}%"
+        else:
+            bat_note = f"{b.name}: charge={cap}%"
+    ev = f"sleep_dropins={len(sleep_dropins)}; mem_sleep={mem_sleep}; {bat_note}"
+    if sleep_dropins and (health_pct is None or health_pct >= 80.0):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if sleep_dropins or (health_pct is not None and health_pct >= 70.0):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Configure `/etc/systemd/sleep.conf.d/` cleanly (disable unsupported hibernate when using ZRAM-only swap) and monitor battery wear.",
+            warn_ratio=0.7,
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Review sleep configuration in `/etc/systemd/sleep.conf.d/` and battery health.",
+    )
+
+
+def check_pwr_daemons_regdom(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "PWR-04", "PWR", "UPower, power-profiles-daemon & Wi-Fi regdom", 2.5
+    if not ctx.is_laptop:
+        return make_result(cid, cat, title, w, "SKIP", "Non-laptop system")
+    pkgs = ctx.pkg_all()
+    has_upower = "upower" in pkgs
+    has_ppd = "power-profiles-daemon" in pkgs
+    has_regdb = "wireless-regdb" in pkgs
+    reg_txt = ctx.read_text(Path("/etc/conf.d/wireless-regdom")) or ""
+    reg_set = bool(re.search(r"^\s*WIRELESS_REGDOM\s*=\s*\"?[A-Z]{2}\"?", reg_txt, re.MULTILINE))
+    up_act = ctx.unit_active("upower.service")
+    ppd_act = ctx.unit_active("power-profiles-daemon.service")
+    ev = f"upower={has_upower}/{up_act or 'unchecked'}; ppd={has_ppd}/{ppd_act or 'unchecked'}; regdb={has_regdb}; regdom_set={reg_set}"
+    if has_upower and has_ppd and has_regdb and reg_set and up_act in ("active", None) and ppd_act in ("active", None):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_upower and has_ppd:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Ensure `wireless-regdb` is installed, set `WIRELESS_REGDOM` in `/etc/conf.d/wireless-regdom`, and verify `upower`/`power-profiles-daemon` are active.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install and enable `upower`, `power-profiles-daemon`, and `wireless-regdb`.",
+    )
+
+
+# =============================================================================
+# 6. WAYLAND, HYPRLAND & QUICKSHELL DESKTOP (DESK — 15 pts)
+# =============================================================================
+
+def check_desk_portals_clipboard(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-01", "DESK", "XDG portals, clipboard & screenshot toolchain", 2.5
+    pkgs = ctx.pkg_all()
+    required = [
+        "xdg-desktop-portal-hyprland",
+        "xdg-desktop-portal-gtk",
+        "wl-clipboard",
+        "cliphist",
+        "grim",
+        "slurp",
+    ]
+    missing = [p for p in required if p not in pkgs]
+    if not missing:
+        return make_result(cid, cat, title, w, "PASS", "All 6 Wayland desktop essentials installed")
+    status = "WARN" if len(missing) <= 2 else "FAIL"
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        status,
+        f"Missing: {', '.join(missing)}",
+        f"Install missing packages: `sudo pacman -S {' '.join(missing)}`.",
+    )
+
+
+def check_desk_wayland_hidpi(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-02", "DESK", "Native Wayland, XWayland HiDPI & GTK dark consistency", 2.5
+    hypr_cfg = (
+        ctx.read_text(ctx.config_dir / "hypr" / "hyprland.lua")
+        or ctx.read_text(ctx.config_dir / "hypr" / "hyprland.conf")
+        or ""
+    )
+    ozone_env = "ELECTRON_OZONE_PLATFORM_HINT" in hypr_cfg
+    xway_zero = bool(re.search(r"force_zero_scaling\s*=\s*true", hypr_cfg))
+    obs_flags = ctx.read_text(ctx.config_dir / "obsidian" / "user-flags.conf") or ""
+    obs_wayland = "--ozone-platform" in obs_flags or "WaylandWindowDecorations" in obs_flags
+    gtk3 = ctx.read_text(ctx.config_dir / "gtk-3.0" / "settings.ini") or ""
+    gtk4 = ctx.read_text(ctx.config_dir / "gtk-4.0" / "settings.ini") or ""
+    gtk_ok = ("prefer-dark-theme=1" in gtk3 or "prefer-dark-theme = 1" in gtk3) and (
+        "prefer-dark-theme=1" in gtk4 or "prefer-dark-theme = 1" in gtk4
+    )
+    parts = [ozone_env, xway_zero, obs_wayland, gtk_ok]
+    ev = f"ELECTRON_OZONE={ozone_env}, xwayland_zero_scale={xway_zero}, obsidian_wayland={obs_wayland}, gtk3+4_dark={gtk_ok}"
+    if all(parts):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN" if sum(parts) >= 2 else "FAIL",
+        ev,
+        "Ensure `ELECTRON_OZONE_PLATFORM_HINT=auto`, `xwayland.force_zero_scaling=true`, Obsidian Wayland flags, and GTK3/4 dark settings are configured.",
+        warn_ratio=sum(parts) / 4.0,
+    )
+
+
+def check_desk_hyprland_integrity(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-03", "DESK", "Hyprland config syntax, exec paths & setting hygiene", 2.5
+    lua_path = ctx.config_dir / "hypr" / "hyprland.lua"
+    conf_path = ctx.config_dir / "hypr" / "hyprland.conf"
+    cfg_path = lua_path if lua_path.is_file() else (conf_path if conf_path.is_file() else None)
+    if not cfg_path:
+        return make_result(cid, cat, title, w, "FAIL", f"No hyprland.lua or hyprland.conf in {ctx.config_dir / 'hypr'}")
+
+    txt = ctx.read_text(cfg_path) or ""
+    issues = []
+
+    # Syntax check if Lua and luac available
+    if cfg_path.suffix == ".lua" and shutil.which("luac"):
+        rc, _, err = ctx.run(["luac", "-p", str(cfg_path)])
+        if rc != 0:
+            issues.append(f"Lua syntax error: {err}")
+
+    # Check explicit absolute paths in exec_cmd / exec-once
+    uncommented = "\n".join(
+        re.sub(r"--.*$", "", re.sub(r"#.*$", "", ln))
+        for ln in txt.splitlines()
+    )
+    missing_execs = []
+    for m in re.finditer(r'exec_cmd\("(/[^"\s]+)', uncommented):
+        p = Path(m.group(1))
+        if not p.exists():
+            missing_execs.append(str(p))
+    if missing_execs:
+        issues.append(f"missing exec path(s): {', '.join(missing_execs)}")
+
+    # Check VRR setting vs welcome doc (informational/consistency check)
+    m_vrr = re.search(r"\bvrr\s*=\s*(\d+)", uncommented)
+    vrr_val = m_vrr.group(1) if m_vrr else "unset"
+    welcome = ctx.read_text(ctx.home / "Notes" / "Welcome - Arch & Hyprland Setup.md") or ""
+    if "vrr = 2" in welcome and vrr_val == "0":
+        issues.append("VRR is 0 in hyprland.lua (docs mention vrr = 2)")
+
+    # Check AQ_DRM_DEVICES symlink target if live config accessible
+    m_drm = re.search(r'hl\.env\("AQ_DRM_DEVICES",\s*"([^"]+)"\)', uncommented)
+    if m_drm and ctx.live_config_accessible:
+        drm_p = Path(m_drm.group(1))
+        if not drm_p.exists():
+            issues.append(f"AQ_DRM_DEVICES target missing: {drm_p}")
+
+    ev = f"file={cfg_path.name}; vrr={vrr_val}" + (f"; findings: {'; '.join(issues)}" if issues else "; syntax & exec paths valid")
+    if not issues:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    fatal = any("syntax error" in i or "missing exec" in i or "target missing" in i for i in issues)
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL" if fatal else "WARN",
+        ev,
+        "Fix broken paths/syntax or align `vrr` setting in `hyprland.lua` with your display preference.",
+        warn_ratio=0.75,
+    )
+
+
+def check_desk_quickshell_health(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-04", "DESK", "Quickshell QML modularity, syntax & event-driven efficiency", 2.5
+    qs_dir = ctx.config_dir / "quickshell"
+    if not qs_dir.is_dir():
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "FAIL",
+            f"Quickshell directory not found at {qs_dir}",
+            "Create a modular Quickshell setup in `~/.config/quickshell/`.",
+        )
+    qml_files = sorted(qs_dir.glob("*.qml"))
+    names = {f.name for f in qml_files}
+    expected = {"shell.qml", "Bar.qml", "Theme.qml", "Launcher.qml", "Notifications.qml", "Osd.qml"}
+    missing_mods = sorted(expected - names)
+
+    brace_errors = []
+    aggressive_timers = []
+    for f in qml_files:
+        txt = ctx.read_text(f) or ""
+        # Strip line comments and quoted strings roughly for brace balance check
+        cleaned = re.sub(r"//.*", "", txt)
+        cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+        cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', cleaned)
+        cleaned = re.sub(r"'(?:\\.|[^'\\])*'", "''", cleaned)
+        if cleaned.count("{") != cleaned.count("}"):
+            brace_errors.append(f"{f.name} ({cleaned.count('{')}/{cleaned.count('}')})")
+        # Detect unconditionally running high-frequency timers (<1000ms with repeat: true and running: true)
+        for tm in re.finditer(r"Timer\s*\{([^}]{0,400})\}", cleaned, re.DOTALL):
+            body = tm.group(1)
+            m_int = re.search(r"interval\s*:\s*(\d+)", body)
+            if (
+                m_int
+                and int(m_int.group(1)) < 1000
+                and re.search(r"repeat\s*:\s*true", body)
+                and re.search(r"running\s*:\s*true", body)
+            ):
+                aggressive_timers.append(f"{f.name}:{m_int.group(1)}ms")
+
+    # Compile-check helper Python scripts
+    py_errors = []
+    py_scripts = sorted((qs_dir / "scripts").glob("*.py")) if (qs_dir / "scripts").is_dir() else []
+    with tempfile.TemporaryDirectory() as td:
+        for ps in py_scripts:
+            try:
+                py_compile.compile(str(ps), cfile=os.path.join(td, ps.name + "c"), doraise=True)
+            except py_compile.PyCompileError as exc:
+                py_errors.append(f"{ps.name}: {exc.msg}")
+
+    ev = (
+        f"{len(qml_files)} QML files, {len(py_scripts)} helper scripts; "
+        f"missing_modules={missing_mods or 'none'}; brace_errs={brace_errors or 'none'}; "
+        f"fast_timers={aggressive_timers or 'none'}; py_errs={py_errors or 'none'}"
+    )
+    if not (missing_mods or brace_errors or aggressive_timers or py_errors):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if brace_errors or py_errors:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "FAIL",
+            ev,
+            "Fix syntax errors in the listed QML or Python helper files.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN",
+        ev,
+        "Replace unconditional sub-second `Timer` polling with event-driven IPC/D-Bus signals or slower fallback timers.",
+    )
+
+
+def check_desk_theme_fonts(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-05", "DESK", "Theme coherence & Nerd/Emoji font coverage", 2.5
+    pkgs = ctx.pkg_all()
+    has_nerd = any("nerd" in p for p in pkgs)
+    has_emoji = any("emoji" in p for p in pkgs)
+    # Check TokyoNight accent/base consistency across configs
+    palette_files = [
+        ctx.config_dir / "quickshell" / "Theme.qml",
+        ctx.config_dir / "hypr" / "hyprland.lua",
+        ctx.config_dir / "kitty" / "kitty.conf",
+        ctx.config_dir / "nvim" / "init.lua",
+        ctx.config_dir / "yazi" / "theme.toml",
+    ]
+    themed_count = 0
+    for pf in palette_files:
+        txt = (ctx.read_text(pf) or "").lower()
+        if any(tok in txt for tok in ("7aa2f7", "1a1b26", "c0caf5", "bb9af7", "tokyonight")):
+            themed_count += 1
+    ev = f"nerd_font={has_nerd}; emoji_font={has_emoji}; palette_coherent={themed_count}/{len(palette_files)} apps"
+    if has_nerd and has_emoji and themed_count >= 4:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if has_nerd and themed_count >= 2:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "WARN",
+            ev,
+            "Install `noto-fonts-emoji` and unify color palette across Quickshell, Hyprland, Kitty, Neovim, and Yazi.",
+        )
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "FAIL",
+        ev,
+        "Install a Nerd Font (e.g., `ttf-jetbrains-mono-nerd`) and `noto-fonts-emoji`, and align app themes.",
+    )
+
+
+def check_desk_recovery_ergonomics(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "DESK-06", "DESK", "Session recovery, safe logout & desktop ergonomics", 2.5
+    hypr_cfg = (
+        ctx.read_text(ctx.config_dir / "hypr" / "hyprland.lua")
+        or ctx.read_text(ctx.config_dir / "hypr" / "hyprland.conf")
+        or ""
+    )
+    idle_cfg = ctx.read_text(ctx.config_dir / "hypr" / "hypridle.conf") or ""
+    has_recover = (ctx.local_bin / "hypr-session-recover").is_file() or (
+        ctx.dotfiles / "local-bin" / "hypr-session-recover"
+    ).is_file()
+    uses_recover = "hypr-session-recover" in idle_cfg
+    has_lock_restore = bool(re.search(r"allow_session_lock_restore\s*=\s*true", hypr_cfg))
+    has_media_keys = "XF86AudioRaiseVolume" in hypr_cfg or "wpctl" in hypr_cfg or "osd" in hypr_cfg.lower()
+    has_bt_popup = (ctx.config_dir / "quickshell" / "BluetoothPopup.qml").is_file()
+    parts = [has_recover and uses_recover, has_lock_restore, has_media_keys, has_bt_popup]
+    ev = f"session_recover={has_recover and uses_recover}; lock_restore={has_lock_restore}; media_keys={has_media_keys}; bt_popup={has_bt_popup}"
+    if all(parts):
+        return make_result(cid, cat, title, w, "PASS", ev)
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN" if sum(parts) >= 2 else "FAIL",
+        ev,
+        "Wire up sleep/DPMS recovery hooks, `allow_session_lock_restore = true`, and media/OSD keybinds.",
+        warn_ratio=sum(parts) / 4.0,
+    )
+
+
+# =============================================================================
+# 7. REPRODUCIBILITY, BACKUPS & DOTFILES QUALITY (OPS — 10 pts)
+# =============================================================================
+
+def check_ops_git_dotfiles(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "OPS-01", "OPS", "Git-tracked dotfiles, clean tree & remote backup", 2.5
+    if not (ctx.dotfiles / ".git").is_dir():
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "FAIL",
+            f"{ctx.dotfiles} is not a git repository",
+            "Initialize git in `~/dotfiles` and push to a private remote (GitHub/GitLab).",
+        )
+    rc_s, status_out, _ = ctx.run(["git", "-C", str(ctx.dotfiles), "status", "--porcelain"])
+    dirty_count = len([ln for ln in status_out.splitlines() if ln.strip()]) if rc_s == 0 else -1
+    rc_r, remote_out, _ = ctx.run(["git", "-C", str(ctx.dotfiles), "remote", "-v"])
+    has_remote = bool(remote_out.strip()) if rc_r == 0 else False
+    has_gitignore = (ctx.dotfiles / ".gitignore").is_file()
+    ev = f"git_repo=yes; .gitignore={has_gitignore}; dirty_files={dirty_count}; remote_configured={has_remote}"
+    if has_gitignore and dirty_count == 0 and has_remote:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    rems = []
+    if dirty_count > 0:
+        rems.append("commit pending snapshot changes (`sync-dotfiles --commit`)")
+    if not has_remote:
+        rems.append("add an off-machine git remote (`git -C ~/dotfiles remote add origin <url> && git push -u origin main`)")
+    if not has_gitignore:
+        rems.append("add a `.gitignore` excluding caches and secrets")
+    status = "WARN" if (dirty_count == 0 or has_remote) else "FAIL"
+    rem_text = "; ".join(rems)
+    rem_text = (rem_text[0].upper() + rem_text[1:] + ".") if rem_text else ""
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        status,
+        ev,
+        rem_text,
+        warn_ratio=0.5,
+    )
+
+
+def check_ops_package_manifests(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "OPS-02", "OPS", "Declarative package manifests vs live pacman state", 2.5
+    repo_file = ctx.dotfiles / "packages-repo.txt"
+    aur_file = ctx.dotfiles / "packages-aur.txt"
+    if not (repo_file.is_file() and aur_file.is_file()):
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "FAIL",
+            "packages-repo.txt or packages-aur.txt missing in dotfiles",
+            "Run `sync-dotfiles` to generate declarative `packages-repo.txt` and `packages-aur.txt`.",
+        )
+    file_repo = {ln.strip() for ln in (ctx.read_text(repo_file) or "").splitlines() if ln.strip()}
+    file_aur = {ln.strip() for ln in (ctx.read_text(aur_file) or "").splitlines() if ln.strip()}
+    live_repo = ctx.pkg_explicit_repo()
+    live_aur = ctx.pkg_explicit_aur()
+    repo_diff = (live_repo - file_repo) | (file_repo - live_repo)
+    aur_diff = (live_aur - file_aur) | (file_aur - live_aur)
+    total_diff = len(repo_diff) + len(aur_diff)
+    if total_diff == 0:
+        return make_result(
+            cid,
+            cat,
+            title,
+            w,
+            "PASS",
+            f"Exact match: {len(live_repo)} repo + {len(live_aur)} AUR packages",
+        )
+    added = sorted((live_repo - file_repo) | (live_aur - file_aur))
+    removed = sorted((file_repo - live_repo) | (file_aur - live_aur))
+    ev = f"drift={total_diff} pkg(s) (+{len(added)}: {', '.join(added[:5])}; -{len(removed)}: {', '.join(removed[:5])})"
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN" if total_diff <= 5 else "FAIL",
+        ev,
+        "Run `sync-dotfiles --commit` to bring package manifests in sync with installed packages.",
+    )
+
+
+def check_ops_config_drift(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "OPS-03", "OPS", "Live /etc & ~/.config vs ~/dotfiles snapshot drift", 2.5
+    drifted: List[str] = []
+    checked = 0
+
+    # Compare dotfiles/etc/* against /etc/*
+    etc_snap = ctx.dotfiles / "etc"
+    if etc_snap.is_dir():
+        for f in sorted(etc_snap.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(etc_snap)
+            live = Path("/etc") / rel
+            checked += 1
+            if not live.exists():
+                drifted.append(f"/etc/{rel} (missing live)")
+            elif os.access(live, os.R_OK) and not filecmp.cmp(f, live, shallow=False):
+                drifted.append(f"/etc/{rel}")
+
+    # Compare dotfiles/config/* against ~/.config/* only if live ~/.config is visible
+    cfg_checked_note = ""
+    if ctx.live_config_accessible and (ctx.dotfiles / "config").is_dir():
+        cfg_snap = ctx.dotfiles / "config"
+        for f in sorted(cfg_snap.rglob("*")):
+            if not f.is_file() or f.is_symlink():
+                continue
+            rel = f.relative_to(cfg_snap)
+            live = ctx.live_config_dir / rel
+            checked += 1
+            if not live.exists():
+                drifted.append(f"~/.config/{rel} (missing live)")
+            elif not filecmp.cmp(f, live, shallow=False):
+                drifted.append(f"~/.config/{rel}")
+    else:
+        cfg_checked_note = " (~/.config skipped: masked in sandbox)"
+
+    if not drifted:
+        return make_result(cid, cat, title, w, "PASS", f"0 drifted files across {checked} compared snapshots{cfg_checked_note}")
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN" if len(drifted) <= 3 else "FAIL",
+        f"{len(drifted)} drifted file(s) out of {checked}: {', '.join(drifted[:5])}{cfg_checked_note}",
+        "Run `sync-dotfiles --commit` to sync live config changes into `~/dotfiles`.",
+    )
+
+
+def check_ops_scripts_and_backups(ctx: ExamContext) -> CheckResult:
+    cid, cat, title, w = "OPS-04", "OPS", "Custom script hygiene & system backup/snapshot tooling", 2.5
+    scripts_dir = ctx.dotfiles / "local-bin"
+    syntax_errs = []
+    non_exec = []
+    checked = 0
+    if scripts_dir.is_dir():
+        for f in sorted(scripts_dir.iterdir()):
+            if not f.is_file():
+                continue
+            first_line = (ctx.read_text(f) or "").splitlines()[:1]
+            shebang = first_line[0] if first_line else ""
+            if not os.access(f, os.X_OK):
+                non_exec.append(f.name)
+            if "bash" in shebang or "sh" in shebang:
+                checked += 1
+                rc, _, err = ctx.run(["bash", "-n", str(f)])
+                if rc != 0:
+                    syntax_errs.append(f"{f.name}: {err}")
+            elif "python" in shebang:
+                checked += 1
+                with tempfile.TemporaryDirectory() as td:
+                    try:
+                        py_compile.compile(str(f), cfile=os.path.join(td, f.name + "c"), doraise=True)
+                    except py_compile.PyCompileError as exc:
+                        syntax_errs.append(f"{f.name}: {exc.msg}")
+
+    pkgs = ctx.pkg_all()
+    backup_tools = [p for p in ("snapper", "timeshift", "borg", "restic", "rclone", "rsync") if p in pkgs]
+    ev = f"scripts_checked={checked}, syntax_errs={syntax_errs or 'none'}, non_exec={non_exec or 'none'}, backup_tools={backup_tools or 'none'}"
+    if not syntax_errs and not non_exec and backup_tools:
+        return make_result(cid, cat, title, w, "PASS", ev)
+    if syntax_errs:
+        return make_result(cid, cat, title, w, "FAIL", ev, "Fix shell/Python syntax errors in your custom scripts.")
+    return make_result(
+        cid,
+        cat,
+        title,
+        w,
+        "WARN",
+        ev,
+        "Install a dedicated backup/snapshot tool (`restic`, `borg`, or `timeshift`/`rsync`) for user data and system rollback.",
+        warn_ratio=0.6,
+    )
+
+
+ALL_CHECKS: List[Callable[[ExamContext], CheckResult]] = [
+    # SYS
+    check_sys_failed_units,
+    check_sys_boot_errors,
+    check_sys_boot_time,
+    check_sys_microcode,
+    check_sys_disk_and_trim,
+    check_sys_kernel_resilience,
+    check_sys_oom_and_timeouts,
+    # PKG
+    check_pkg_orphans,
+    check_pkg_pacnew,
+    check_pkg_pacman_conf,
+    check_pkg_cache,
+    check_pkg_reflector,
+    check_pkg_aur_footprint,
+    check_pkg_cve_and_firmware,
+    # SEC
+    check_sec_firewall,
+    check_sec_listening_ports,
+    check_sec_kernel_sysctls,
+    check_sec_net_sysctls,
+    check_sec_ssh_and_accounts,
+    check_sec_disk_and_boot,
+    check_sec_screen_lock,
+    check_sec_polkit_and_permissions,
+    # PERF
+    check_perf_zram,
+    check_perf_tcp_bbr,
+    check_perf_memory_thp,
+    check_perf_gpu_hwdec,
+    check_perf_audio_stack,
+    check_perf_thermal_scaling,
+    # PWR
+    check_pwr_hybrid_gpu,
+    check_pwr_idle_pipeline,
+    check_pwr_sleep_and_battery,
+    check_pwr_daemons_regdom,
+    # DESK
+    check_desk_portals_clipboard,
+    check_desk_wayland_hidpi,
+    check_desk_hyprland_integrity,
+    check_desk_quickshell_health,
+    check_desk_theme_fonts,
+    check_desk_recovery_ergonomics,
+    # OPS
+    check_ops_git_dotfiles,
+    check_ops_package_manifests,
+    check_ops_config_drift,
+    check_ops_scripts_and_backups,
+]
+
+
+def compute_rank(pct: float) -> Tuple[str, str]:
+    if pct >= 95.0:
+        return "S", "Legendary — Production-Hardened Arch Workstation"
+    if pct >= 90.0:
+        return "A+", "Outstanding Build"
+    if pct >= 85.0:
+        return "A", "Excellent Daily Driver"
+    if pct >= 80.0:
+        return "B+", "Strong Build with Minor Gaps"
+    if pct >= 75.0:
+        return "B", "Solid Build, Ready for Polish"
+    if pct >= 65.0:
+        return "C", "Functional, Several Improvements Recommended"
+    if pct >= 50.0:
+        return "D", "Needs Attention"
+    return "F", "Critical Gaps Found"
+
+
+def summarize(results: List[CheckResult], ctx: ExamContext) -> dict:
+    by_cat: Dict[str, dict] = {}
+    for code, (name, nominal_max) in CATEGORIES.items():
+        cat_res = [r for r in results if r.category == code]
+        if not cat_res:
+            continue
+        earned = sum(r.score for r in cat_res if r.status != "SKIP")
+        possible = sum(r.weight for r in cat_res if r.status != "SKIP")
+        pct = (earned / possible * 100.0) if possible > 0 else 0.0
+        by_cat[code] = {
+            "name": name,
+            "earned": round(earned, 2),
+            "possible": round(possible, 2),
+            "nominal_max": nominal_max,
+            "percent": round(pct, 1),
+            "counts": {
+                s: sum(1 for r in cat_res if r.status == s)
+                for s in ("PASS", "WARN", "FAIL", "SKIP")
+            },
+            "checks": [dataclasses.asdict(r) for r in cat_res],
+        }
+
+    total_earned = sum(c["earned"] for c in by_cat.values())
+    total_possible = sum(c["possible"] for c in by_cat.values())
+    total_pct = round((total_earned / total_possible * 100.0) if total_possible > 0 else 0.0, 1)
+    grade, verdict = compute_rank(total_pct)
+
+    return {
+        "timestamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "host": socket.gethostname(),
+        "kernel": platform.release(),
+        "systemd_live": ctx.systemd_available,
+        "is_laptop": ctx.is_laptop,
+        "dotfiles_dir": str(ctx.dotfiles),
+        "config_source": ctx.config_source,
+        "overall": {
+            "earned": round(total_earned, 2),
+            "possible": round(total_possible, 2),
+            "percent": total_pct,
+            "grade": grade,
+            "verdict": verdict,
+            "counts": {
+                s: sum(1 for r in results if r.status == s)
+                for s in ("PASS", "WARN", "FAIL", "SKIP")
+            },
+        },
+        "categories": by_cat,
+    }
+
+
+def render_terminal(report: dict, color: bool = True) -> str:
+    def c(code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    badge_colors = {"PASS": "1;32", "WARN": "1;33", "FAIL": "1;31", "SKIP": "1;90"}
+    ov = report["overall"]
+    lines: List[str] = []
+    lines.append(c("1;36", "=" * 78))
+    lines.append(c("1;36", "  ARCH LINUX + HYPRLAND + QUICKSHELL BUILD EXAM"))
+    lines.append(c("1;36", "=" * 78))
+    lines.append(
+        f"  Host: {report['host']}  |  Kernel: {report['kernel']}  |  Date: {report['timestamp']}"
+    )
+    lines.append(
+        f"  Live systemd: {'yes' if report['systemd_live'] else 'NO (sandboxed)'}  |  Laptop: {'yes' if report['is_laptop'] else 'no'}"
+    )
+    lines.append(f"  Config source: {report['config_source']}")
+    lines.append("")
+
+    # Category summary table
+    lines.append(c("1;37", "  CATEGORY SCORES"))
+    lines.append("  " + "-" * 74)
+    for code, cat in report["categories"].items():
+        bar_len = 20
+        filled = int(round((cat["percent"] / 100.0) * bar_len))
+        bar = "#" * filled + "-" * (bar_len - filled)
+        cnt = cat["counts"]
+        lines.append(
+            f"  {code:<4} {cat['name']:<43} [{bar}] {cat['earned']:>5.1f}/{cat['possible']:<4.1f} ({cat['percent']:>5.1f}%)"
+            f"  P:{cnt['PASS']} W:{cnt['WARN']} F:{cnt['FAIL']}" + (f" S:{cnt['SKIP']}" if cnt["SKIP"] else "")
+        )
+    lines.append("  " + "-" * 74)
+    grade_color = "1;32" if ov["percent"] >= 85 else ("1;33" if ov["percent"] >= 70 else "1;31")
+    lines.append(
+        "  "
+        + c(
+            grade_color,
+            f"OVERALL SCORE: {ov['earned']:.2f} / {ov['possible']:.1f} ({ov['percent']:.1f}%)  —  RANK: {ov['grade']} ({ov['verdict']})",
+        )
+    )
+    lines.append("")
+
+    # Detailed per-category checks
+    for code, cat in report["categories"].items():
+        lines.append(c("1;34", f"[{code}] {cat['name']} ({cat['earned']:.2f}/{cat['possible']:.1f} pts — {cat['percent']:.1f}%)"))
+        for chk in cat["checks"]:
+            st = chk["status"]
+            tag = c(badge_colors[st], f"[{st:<4}]")
+            pts = f"{chk['score']:.2f}/{chk['weight']:.1f}" if st != "SKIP" else "SKIP"
+            lines.append(f"  {tag} {chk['id']} {chk['title']} ({pts})")
+            lines.append(f"         Evidence: {chk['evidence']}")
+            if chk["remediation"]:
+                lines.append(c("33", f"         Fix:      {chk['remediation']}"))
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def render_markdown(report: dict) -> str:
+    ov = report["overall"]
+    lines: List[str] = [
+        "# Arch Linux + Hyprland + Quickshell Build Exam",
+        "",
+        f"- **Date:** {report['timestamp']}",
+        f"- **Host:** `{report['host']}` | **Kernel:** `{report['kernel']}`",
+        f"- **Live systemd:** `{report['systemd_live']}` | **Laptop:** `{report['is_laptop']}`",
+        f"- **Config source:** `{report['config_source']}`",
+        f"- **Overall Score:** **{ov['earned']:.2f} / {ov['possible']:.1f} ({ov['percent']:.1f}%)** — **Rank `{ov['grade']}`** ({ov['verdict']})",
+        f"- **Summary:** {ov['counts']['PASS']} PASS · {ov['counts']['WARN']} WARN · {ov['counts']['FAIL']} FAIL · {ov['counts']['SKIP']} SKIP",
+        "",
+        "## Category Breakdown",
+        "",
+        "| Code | Category | Score | Percent | PASS | WARN | FAIL | SKIP |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for code, cat in report["categories"].items():
+        c = cat["counts"]
+        lines.append(
+            f"| `{code}` | {cat['name']} | {cat['earned']:.2f}/{cat['possible']:.1f} | {cat['percent']:.1f}% | {c['PASS']} | {c['WARN']} | {c['FAIL']} | {c['SKIP']} |"
+        )
+    lines.append("")
+    lines.append("## Detailed Criteria Results")
+    lines.append("")
+    for code, cat in report["categories"].items():
+        lines.append(f"### {code} — {cat['name']} ({cat['earned']:.2f}/{cat['possible']:.1f} pts, {cat['percent']:.1f}%)")
+        lines.append("")
+        lines.append("| ID | Status | Check | Score | Evidence |")
+        lines.append("| :--- | :---: | :--- | ---: | :--- |")
+        for chk in cat["checks"]:
+            pts = f"{chk['score']:.2f}/{chk['weight']:.1f}" if chk["status"] != "SKIP" else "SKIP"
+            ev = chk["evidence"].replace("|", "\\|")
+            lines.append(f"| `{chk['id']}` | **{chk['status']}** | {chk['title']} | {pts} | {ev} |")
+        rems = [chk for chk in cat["checks"] if chk["remediation"]]
+        if rems:
+            lines.append("")
+            lines.append("**Recommended Fixes:**")
+            for chk in rems:
+                lines.append(f"- **`{chk['id']}` ({chk['status']}):** {chk['remediation']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Score and audit an Arch Linux + Hyprland + Quickshell build across 7 criteria."
+    )
+    parser.add_argument(
+        "--dotfiles",
+        type=Path,
+        default=Path(os.environ.get("DOTFILES_DIR", str(Path.home() / "dotfiles"))),
+        help="Path to dotfiles repository (default: ~/dotfiles)",
+    )
+    parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help="Override XDG config directory (default: ~/.config)",
+    )
+    parser.add_argument(
+        "--category",
+        type=str,
+        default=None,
+        help="Comma-separated category codes to run (e.g., SYS,SEC,DESK)",
+    )
+    parser.add_argument("--json", action="store_true", help="Output JSON report to stdout")
+    parser.add_argument(
+        "--markdown",
+        nargs="?",
+        const="-",
+        default=None,
+        help="Output Markdown report to stdout (or to the given file path)",
+    )
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI terminal colors")
+    args = parser.parse_args(argv)
+
+    ctx = ExamContext(dotfiles_dir=args.dotfiles, config_dir=args.config_dir)
+
+    allowed_cats: Optional[Set[str]] = None
+    if args.category:
+        allowed_cats = {c.strip().upper() for c in args.category.split(",") if c.strip()}
+
+    results: List[CheckResult] = []
+    for fn in ALL_CHECKS:
+        res = fn(ctx)
+        if allowed_cats is None or res.category in allowed_cats:
+            results.append(res)
+
+    report = summarize(results, ctx)
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif args.markdown is not None:
+        md = render_markdown(report)
+        if args.markdown == "-":
+            print(md)
+        else:
+            out_path = Path(args.markdown).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(md, encoding="utf-8")
+            print(f"Wrote Markdown report to {out_path}")
+    else:
+        use_color = (not args.no_color) and sys.stdout.isatty()
+        print(render_terminal(report, color=use_color))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

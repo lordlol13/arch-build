@@ -1,1 +1,1 @@
-root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open
+root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open transparent_hugepage=madvise

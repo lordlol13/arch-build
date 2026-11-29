@@ -88,15 +88,17 @@ hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
 -- Please note permission changes here require a Hyprland restart and are not applied on-the-fly
 -- for security reasons
 
--- hl.config({
---   ecosystem = {
---     enforce_permissions = true,
---   },
--- })
+hl.config({
+  ecosystem = {
+    enforce_permissions = true,
+  },
+})
 
--- hl.permission("/usr/(bin|local/bin)/grim", "screencopy", "allow")
--- hl.permission("/usr/(lib|libexec|lib64)/xdg-desktop-portal-hyprland", "screencopy", "allow")
--- hl.permission("/usr/(bin|local/bin)/hyprpm", "plugin", "allow")
+hl.permission("/usr/(bin|local/bin)/grim", "screencopy", "allow")
+hl.permission("/usr/(lib|libexec|lib64)/xdg-desktop-portal-hyprland", "screencopy", "allow")
+hl.permission("/usr/(bin|local/bin)/quickshell", "screencopy", "allow")
+hl.permission("/usr/(bin|local/bin)/hyprlock", "screencopy", "allow")
+hl.permission("/usr/(bin|local/bin)/hyprpm", "plugin", "allow")
 
 
 -----------------------
@@ -239,11 +241,15 @@ hl.config({
         mouse_move_enables_dpms    = true,
         key_press_enables_dpms     = true,
         allow_session_lock_restore = true,
-        vrr                        = 2,
+        vrr                        = 0,
     },
 
     xwayland = {
         force_zero_scaling = true,
+    },
+
+    debug = {
+        disable_logs = true,
     },
 })
 

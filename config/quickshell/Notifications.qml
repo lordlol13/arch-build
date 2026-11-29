@@ -11,6 +11,16 @@ Scope {
 
     property bool dnd: false
 
+    function sanitizeBody(raw) {
+        if (!raw) return "";
+        let s = String(raw);
+        // Preserve valid HTML entities while escaping stray '&'
+        s = s.replace(/&(?!(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;");
+        // Escape '<' unless it opens a safe Freedesktop notification markup tag
+        s = s.replace(/<(?!\/?(?:b|i|u|a(?:\s+[^>]*)?|br\s*\/?)>)/gi, "&lt;");
+        return s;
+    }
+
     function dismissAll() {
         const list = notifServer.trackedNotifications.values.slice();
         for (let i = 0; i < list.length; i++) {
@@ -51,7 +61,7 @@ Scope {
         }
 
         implicitWidth: 360
-        implicitHeight: Math.max(1, notifColumn.implicitHeight)
+        implicitHeight: Math.min(600, Math.max(1, notifColumn.implicitHeight))
         color: "transparent"
 
         WlrLayershell.layer: WlrLayer.Overlay
@@ -59,10 +69,17 @@ Scope {
         WlrLayershell.namespace: "quickshell-notifications"
         exclusionMode: ExclusionMode.Ignore
 
-        ColumnLayout {
-            id: notifColumn
-            width: 360
-            spacing: 8
+        Flickable {
+            anchors.fill: parent
+            contentWidth: width
+            contentHeight: notifColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ColumnLayout {
+                id: notifColumn
+                width: 360
+                spacing: 8
 
             Repeater {
                 model: notifServer.trackedNotifications
@@ -182,7 +199,7 @@ Scope {
                         Text {
                             visible: notifCard.modelData && notifCard.modelData.body !== ""
                             Layout.fillWidth: true
-                            text: notifCard.modelData ? notifCard.modelData.body : ""
+                            text: notifCard.modelData ? root.sanitizeBody(notifCard.modelData.body) : ""
                             color: Theme.fgMuted
                             font.family: Theme.fontFamily
                             font.pixelSize: 12
@@ -236,6 +253,7 @@ Scope {
                         }
                     }
                 }
+            }
             }
         }
     }

@@ -62,12 +62,17 @@ Scope {
 
     function openMode(targetMode) {
         mode = targetMode;
+        searchInput.text = "";
+        launcherWindow.searchQuery = "";
+        launcherWindow.selectedIndex = 0;
+        appList.positionViewAtBeginning();
         if (targetMode === "clipboard") {
             clipListProc.running = true;
         } else if (targetMode === "wallpaper") {
             wallListProc.running = true;
         }
         launcherVisible = true;
+        searchInput.forceActiveFocus();
     }
 
     function open() {

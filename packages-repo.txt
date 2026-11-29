@@ -48,6 +48,7 @@ nvtop
 obsidian
 openssh
 pacman-contrib
+papirus-icon-theme
 pipewire
 pipewire-alsa
 pipewire-jack
@@ -64,6 +65,7 @@ rtkit
 slurp
 sof-firmware
 sudo
+telegram-desktop
 thermald
 ttf-jetbrains-mono-nerd
 unzip

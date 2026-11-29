@@ -12,7 +12,8 @@ ShellRoot {
         onToggleLauncher: launcher.toggle()
         onTogglePowerMenu: launcher.togglePower()
         onToggleWallpaperMenu: launcher.toggleWallpaper()
-        onShowVolumeOsd: osd.triggerVolume()
+        onAdjustVolumeRequested: delta => osd.adjustVolume(delta)
+        onToggleMuteRequested: osd.toggleMute()
         onShowBrightnessOsd: pct => osd.showBrightness(pct)
         onShowNightLightOsd: active => osd.showNightLight(active)
         onCalendarOpenChanged: {

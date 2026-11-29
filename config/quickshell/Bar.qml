@@ -16,9 +16,14 @@ Scope {
     property bool barVisible: true
     property bool calendarOpen: false
     property bool bluetoothOpen: false
+    property var activePopupScreen: null
     property bool nightLightActive: false
     property int calYearOffset: 0
     property int calMonthOffset: 0
+
+    function defaultPopupScreen() {
+        return (Quickshell.screens && Quickshell.screens.length > 0) ? Quickshell.screens[0] : null;
+    }
 
     // Bluetooth reactive state
     property bool btPowered: false
@@ -39,12 +44,15 @@ Scope {
         }
     }
 
-    function toggleBluetoothMenu() {
+    function toggleBluetoothMenu(targetScreen) {
         calendarOpen = false;
         bluetoothOpen = !bluetoothOpen;
         if (bluetoothOpen) {
+            activePopupScreen = targetScreen || defaultPopupScreen();
             refreshBluetoothStatus();
             btPollTimer.restart();
+        } else if (!calendarOpen) {
+            activePopupScreen = null;
         }
     }
 
@@ -69,6 +77,8 @@ Scope {
     }
 
     function pairBluetoothDevice(mac, name) {
+        if (root.btActionPending || btActionProc.running) return;
+        btStatusClearTimer.stop();
         root.btActionPending = true;
         root.btStatusMessage = "Pairing with " + (name || mac) + "...";
         btActionProc.command = ["/home/aloha/.config/quickshell/scripts/bluetooth.py", "pair", mac];
@@ -76,6 +86,8 @@ Scope {
     }
 
     function connectBluetoothDevice(mac, name) {
+        if (root.btActionPending || btActionProc.running) return;
+        btStatusClearTimer.stop();
         root.btActionPending = true;
         root.btStatusMessage = "Connecting to " + (name || mac) + "...";
         btActionProc.command = ["/home/aloha/.config/quickshell/scripts/bluetooth.py", "connect", mac];
@@ -83,6 +95,8 @@ Scope {
     }
 
     function disconnectBluetoothDevice(mac, name) {
+        if (root.btActionPending || btActionProc.running) return;
+        btStatusClearTimer.stop();
         root.btActionPending = true;
         root.btStatusMessage = "Disconnecting " + (name || mac) + "...";
         btActionProc.command = ["/home/aloha/.config/quickshell/scripts/bluetooth.py", "disconnect", mac];
@@ -90,6 +104,8 @@ Scope {
     }
 
     function removeBluetoothDevice(mac, name) {
+        if (root.btActionPending || btActionProc.running) return;
+        btStatusClearTimer.stop();
         root.btActionPending = true;
         root.btStatusMessage = "Removing " + (name || mac) + "...";
         btActionProc.command = ["/home/aloha/.config/quickshell/scripts/bluetooth.py", "remove", mac];
@@ -99,14 +115,18 @@ Scope {
     signal toggleLauncher()
     signal togglePowerMenu()
     signal toggleWallpaperMenu()
-    signal showVolumeOsd()
+    signal adjustVolumeRequested(real delta)
+    signal toggleMuteRequested()
     signal showBrightnessOsd(int pct)
     signal showNightLightOsd(bool active)
 
     function toggleNightLight() {
         nightLightActive = !nightLightActive;
         if (nightLightActive) {
-            Quickshell.execDetached(["sh", "-c", "pkill -x hyprsunset 2>/dev/null; hyprsunset -t 4500"]);
+            Quickshell.execDetached([
+                "sh", "-c",
+                "pkill -x hyprsunset 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x hyprsunset >/dev/null || break; sleep 0.05; done; exec hyprsunset -t 4500"
+            ]);
         } else {
             Quickshell.execDetached(["pkill", "-x", "hyprsunset"]);
         }
@@ -167,28 +187,11 @@ Scope {
     }
 
     function adjustVolume(delta) {
-        if (root.hasPwAudio) {
-            const audio = Pipewire.defaultAudioSink.audio;
-            audio.volume = Math.max(0.0, Math.min(1.0, Math.round((audio.volume + delta) * 20) / 20));
-            root.showVolumeOsd();
-        } else {
-            const arg = delta >= 0 ? Math.round(delta * 100) + "%+" : Math.round(-delta * 100) + "%-";
-            wpctlActionProc.command = delta >= 0
-                ? ["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", arg]
-                : ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", arg];
-            wpctlActionProc.running = true;
-        }
+        root.adjustVolumeRequested(delta);
     }
 
     function toggleMute() {
-        if (root.hasPwAudio) {
-            const audio = Pipewire.defaultAudioSink.audio;
-            audio.muted = !audio.muted;
-            root.showVolumeOsd();
-        } else {
-            wpctlActionProc.command = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"];
-            wpctlActionProc.running = true;
-        }
+        root.toggleMuteRequested();
     }
 
     function readBrightnessFromSysfs() {
@@ -218,14 +221,6 @@ Scope {
         path: "/sys/class/backlight/intel_backlight/max_brightness"
         blockLoading: true
         printErrors: false
-    }
-
-    Process {
-        id: wpctlActionProc
-        onExited: (code, status) => {
-            if (!wpctlProc.running) wpctlProc.running = true;
-            root.showVolumeOsd();
-        }
     }
 
     Process {
@@ -338,7 +333,7 @@ Scope {
     Process {
         id: ethIpProc
         property string devName: "eth0"
-        command: ["sh", "-c", "ip -4 -o addr show dev \"" + devName + "\" 2>/dev/null | awk '{split($4,a,\"/\"); print a[1]; exit}'"]
+        command: ["sh", "-c", "ip -4 -o addr show dev \"$1\" 2>/dev/null | awk '{split($4,a,\"/\"); print a[1]; exit}'", "_", ethIpProc.devName]
         stdout: SplitParser {
             onRead: data => {
                 const ip = data.trim();
@@ -448,17 +443,52 @@ Scope {
         }
     }
 
+    Timer {
+        id: btStatusClearTimer
+        interval: 4000
+        repeat: false
+        onTriggered: {
+            if (!root.btActionPending) {
+                root.btStatusMessage = "";
+            }
+        }
+    }
+
     Process {
         id: btActionProc
+        property string lastActionOutput: ""
         stdout: StdioCollector {
             onStreamFinished: {
+                btActionProc.lastActionOutput = text.trim();
                 root.btActionPending = false;
-                root.btStatusMessage = "";
+                let failedMsg = "";
+                if (btActionProc.lastActionOutput) {
+                    try {
+                        const res = JSON.parse(btActionProc.lastActionOutput);
+                        if (res && res.success === false) {
+                            const detail = String(res.output || "Bluetooth action failed").trim().split("\n")[0];
+                            failedMsg = "Failed: " + detail;
+                        }
+                    } catch (e) {
+                        // Ignore non-JSON output
+                    }
+                }
+                if (failedMsg) {
+                    root.btStatusMessage = failedMsg;
+                    btStatusClearTimer.restart();
+                    Quickshell.execDetached(["/home/aloha/.local/bin/notify-send", "-a", "Bluetooth", "-u", "normal", "Bluetooth Error", failedMsg]);
+                } else {
+                    root.btStatusMessage = "";
+                }
                 root.refreshBluetoothStatus();
             }
         }
         onExited: (code, status) => {
             root.btActionPending = false;
+            if (code !== 0 && !root.btStatusMessage) {
+                root.btStatusMessage = "Failed: Bluetooth command exited with code " + code;
+                btStatusClearTimer.restart();
+            }
             root.refreshBluetoothStatus();
         }
     }
@@ -527,6 +557,7 @@ Scope {
             if (!root.upowerReady && !batProc.running) batProc.running = true;
             if (!netProc.running) netProc.running = true;
             if (!netMonitorProc.running) netMonitorProc.running = true;
+            if (!nightLightCheckProc.running) nightLightCheckProc.running = true;
         }
     }
 
@@ -606,11 +637,12 @@ Scope {
             WlrLayershell.namespace: "quickshell-bar"
 
             HyprlandFocusGrab {
-                active: root.calendarOpen || root.bluetoothOpen
+                active: (root.calendarOpen || root.bluetoothOpen) && (root.activePopupScreen === barWindow.screen)
                 windows: [barWindow].concat(calPopupLoader.item ? [calPopupLoader.item] : []).concat(btPopupLoader.item ? [btPopupLoader.item] : [])
                 onCleared: {
                     root.calendarOpen = false;
                     root.bluetoothOpen = false;
+                    root.activePopupScreen = null;
                 }
             }
 
@@ -806,6 +838,7 @@ Scope {
                             root.calYearOffset = 0;
                             root.calMonthOffset = 0;
                             root.calendarOpen = !root.calendarOpen;
+                            root.activePopupScreen = root.calendarOpen ? barWindow.screen : null;
                         }
                     }
                 }
@@ -1013,7 +1046,7 @@ Scope {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: mouse => {
                                 if (mouse.button === Qt.LeftButton) {
-                                    root.toggleBluetoothMenu();
+                                    root.toggleBluetoothMenu(barWindow.screen);
                                 } else if (mouse.button === Qt.RightButton) {
                                     root.toggleBluetoothPower();
                                 }
@@ -1166,7 +1199,7 @@ Scope {
             // Lazy-loaded Monthly Calendar & Bluetooth Popups
             LazyLoader {
                 id: calPopupLoader
-                active: root.calendarOpen
+                active: root.calendarOpen && (root.activePopupScreen === barWindow.screen)
                 component: CalendarPopup {
                     anchorWindow: barWindow
                     anchorItem: clockPill
@@ -1180,7 +1213,7 @@ Scope {
 
             LazyLoader {
                 id: btPopupLoader
-                active: root.bluetoothOpen
+                active: root.bluetoothOpen && (root.activePopupScreen === barWindow.screen)
                 component: BluetoothPopup {
                     anchorWindow: barWindow
                     anchorItem: btPill

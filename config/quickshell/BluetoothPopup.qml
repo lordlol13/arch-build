@@ -139,32 +139,40 @@ PopupWindow {
                 }
             }
 
-            // ACTION PENDING BANNER
+            // ACTION PENDING / ERROR BANNER
             Rectangle {
-                visible: root.barRoot.btActionPending
+                readonly property bool isError: !root.barRoot.btActionPending && root.barRoot.btStatusMessage.indexOf("Failed:") === 0
+                visible: root.barRoot.btActionPending || root.barRoot.btStatusMessage !== ""
                 Layout.fillWidth: true
-                Layout.preferredHeight: 28
+                Layout.preferredHeight: Math.max(28, btBannerText.implicitHeight + 12)
                 radius: 6
-                color: Qt.rgba(224 / 255, 175 / 255, 104 / 255, 0.15)
-                border.color: Theme.yellow
+                color: isError ? Qt.rgba(247 / 255, 118 / 255, 142 / 255, 0.15) : Qt.rgba(224 / 255, 175 / 255, 104 / 255, 0.15)
+                border.color: isError ? Theme.red : Theme.yellow
                 border.width: 1
 
                 RowLayout {
-                    anchors.centerIn: parent
+                    anchors {
+                        fill: parent
+                        leftMargin: 10
+                        rightMargin: 10
+                    }
                     spacing: 6
 
                     Text {
-                        text: "󱥸"
-                        color: Theme.yellow
+                        text: parent.parent.isError ? "󰅙" : "󱥸"
+                        color: parent.parent.isError ? Theme.red : Theme.yellow
                         font.family: Theme.fontFamily
                         font.pixelSize: 12
                     }
 
                     Text {
+                        id: btBannerText
+                        Layout.fillWidth: true
                         text: root.barRoot.btStatusMessage
                         color: Theme.fg
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
+                        elide: Text.ElideRight
                     }
                 }
             }

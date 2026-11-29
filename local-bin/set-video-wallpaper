@@ -68,12 +68,15 @@ case "$EXT_LOWER" in
         # Live wallpaper pinned to Intel iGPU VAAPI render node so Nvidia RTX 4050 stays in D3cold sleep
         # -p -a max auto-pauses video decoding whenever a window is maximized or fullscreen
         mpvpaper -p -a max -o "no-config vo=libmpv gpu-hwdec-interop=vaapi no-audio loop hwdec=vaapi drm-device=/dev/dri/by-path/pci-0000:00:02.0-card vaapi-device=/dev/dri/by-path/pci-0000:00:02.0-render profile=fast" '*' "$TARGET" >/dev/null 2>&1 & disown
-        # Extract a preview frame for hyprlock so the lock screen matches the live wallpaper
-        if command -v ffmpeg >/dev/null 2>&1 && [ -f "$HYPRLOCK_CONF" ]; then
+        # Extract a preview frame atomically for hyprlock (hyprlock.conf stays immutable)
+        if command -v ffmpeg >/dev/null 2>&1; then
             (
-                ffmpeg -y -loglevel error -ss 00:00:01 -i "$TARGET" -frames:v 1 "$LOCK_FRAME" >/dev/null 2>&1 && \
-                [ -s "$LOCK_FRAME" ] && \
-                sed -i "s|^[[:space:]]*path = .*|    path = $LOCK_FRAME|" "$HYPRLOCK_CONF"
+                TMP_FRAME="${LOCK_FRAME}.tmp.png"
+                if ffmpeg -y -loglevel error -ss 00:00:01 -i "$TARGET" -frames:v 1 "$TMP_FRAME" >/dev/null 2>&1 && [ -s "$TMP_FRAME" ]; then
+                    mv -f "$TMP_FRAME" "$LOCK_FRAME"
+                else
+                    rm -f "$TMP_FRAME"
+                fi
             ) & disown
         fi
         if [ "$IS_RESTORE" -eq 0 ]; then
@@ -92,8 +95,19 @@ wallpaper {
     fit_mode = cover
 }
 EOF
-        if [ -f "$HYPRLOCK_CONF" ]; then
-            sed -i "s|^[[:space:]]*path = .*|    path = $TARGET|" "$HYPRLOCK_CONF"
+        # Atomically update hyprlock wallpaper cache without mutating hyprlock.conf
+        TMP_FRAME="${LOCK_FRAME}.tmp.png"
+        if [ "$EXT_LOWER" = "png" ]; then
+            cp -f "$TARGET" "$TMP_FRAME" && mv -f "$TMP_FRAME" "$LOCK_FRAME"
+        elif command -v ffmpeg >/dev/null 2>&1; then
+            if ffmpeg -y -loglevel error -i "$TARGET" -frames:v 1 "$TMP_FRAME" >/dev/null 2>&1 && [ -s "$TMP_FRAME" ]; then
+                mv -f "$TMP_FRAME" "$LOCK_FRAME"
+            else
+                rm -f "$TMP_FRAME"
+                ln -sfn "$TARGET" "$LOCK_FRAME"
+            fi
+        else
+            ln -sfn "$TARGET" "$LOCK_FRAME"
         fi
         # Reload seamlessly over IPC if hyprpaper is already running (zero black-screen flash)
         if pgrep -x hyprpaper >/dev/null 2>&1; then

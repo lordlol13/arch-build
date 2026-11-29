@@ -82,10 +82,25 @@ ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0302
 EOF
 chmod 0644 /etc/udev/rules.d/80-nvidia-pm.rules
 
-# Embed i915 in MODULES and 80-nvidia-pm.rules in initramfs FILES so early KMS uses i915 cleanly
+# Embed i915 in MODULES and both NVIDIA PM + I2C touchpad udev rules in initramfs FILES
 backup_file /etc/mkinitcpio.conf
 sed -i -E 's|^MODULES=\(.*\)|MODULES=(i915)|' /etc/mkinitcpio.conf
-sed -i 's|^FILES=()|FILES=(/etc/udev/rules.d/80-nvidia-pm.rules)|' /etc/mkinitcpio.conf
+sed -i -E 's|^FILES=\(.*\)|FILES=(/etc/udev/rules.d/80-nvidia-pm.rules /etc/udev/rules.d/90-touchpad-i2c-power.rules)|' /etc/mkinitcpio.conf
+
+# Disable Intel i915 PSR on Raptor Lake-P eDP 180Hz to prevent display freezes & page-flip EINVAL
+backup_file /etc/modprobe.d/i915.conf
+cat <<'EOF' > /etc/modprobe.d/i915.conf
+options i915 enable_psr=0
+EOF
+chmod 0644 /etc/modprobe.d/i915.conf
+
+# Blacklist iTCO_wdt to eliminate reboot watchdog0 warnings and overhead
+backup_file /etc/modprobe.d/blacklist-watchdog.conf
+cat <<'EOF' > /etc/modprobe.d/blacklist-watchdog.conf
+blacklist iTCO_wdt
+blacklist iTCO_vendor_support
+EOF
+chmod 0644 /etc/modprobe.d/blacklist-watchdog.conf
 
 udevadm control --reload-rules
 udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x10de
@@ -187,11 +202,12 @@ if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
   modprobe tcp_bbr
 fi
 
-# Update /etc/sysctl.d/99-laptop-optimize.conf (preserving existing ZRAM & NMI settings)
+# Update /etc/sysctl.d/99-laptop-optimize.conf (ZRAM & memory responsiveness + min_free_kbytes + NMI + BBR)
 backup_file /etc/sysctl.d/99-laptop-optimize.conf
 cat <<'EOF' > /etc/sysctl.d/99-laptop-optimize.conf
 # ZRAM & memory responsiveness optimizations
-vm.swappiness = 180
+vm.swappiness = 150
+vm.min_free_kbytes = 131072
 vm.watermark_boost_factor = 0
 vm.watermark_scale_factor = 125
 vm.page-cluster = 0
@@ -205,15 +221,50 @@ kernel.nmi_watchdog = 0
 kernel.kptr_restrict = 1
 net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
 chmod 0644 /etc/sysctl.d/99-laptop-optimize.conf
 if [[ "${RUNNING_MODULES_EXIST}" == true ]]; then
   sysctl --system >/dev/null
-  ok "Applied /etc/sysctl.d/99-laptop-optimize.conf (including BBR & rp_filter)."
+  ok "Applied /etc/sysctl.d/99-laptop-optimize.conf (including min_free_kbytes, BBR & rp_filter)."
 else
   sysctl --system >/dev/null || warn "Some sysctl keys (e.g., BBR/fq) require reboot to load modules."
+fi
+
+# Apply THP=madvise live immediately and configure ZRAM = ram for next boot
+if [[ -w /sys/kernel/mm/transparent_hugepage/enabled ]]; then
+  echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+  ok "Set live transparent_hugepage to madvise."
+fi
+
+backup_file /etc/systemd/zram-generator.conf
+cat <<'EOF' > /etc/systemd/zram-generator.conf
+[zram0]
+zram-size = ram
+compression-algorithm = zstd
+swap-priority = 100
+EOF
+chmod 0644 /etc/systemd/zram-generator.conf
+
+# Configure wireless regulatory domain (UZ) and apply live
+if [[ -f /etc/conf.d/wireless-regdom ]]; then
+  backup_file /etc/conf.d/wireless-regdom
+fi
+mkdir -p /etc/conf.d
+cat <<'EOF' > /etc/conf.d/wireless-regdom
+WIRELESS_REGDOM="UZ"
+EOF
+chmod 0644 /etc/conf.d/wireless-regdom
+if [[ -x /usr/bin/set-wireless-regdom ]]; then
+  /usr/bin/set-wireless-regdom || warn "set-wireless-regdom returned non-zero."
+  ok "Configured WIRELESS_REGDOM=\"UZ\"."
 fi
 
 # Fix /etc/hosts to map local hostname 'muzaffar'
@@ -235,11 +286,28 @@ chmod 0644 "${AUTOLOGIN_CONF}"
 systemctl daemon-reload
 ok "Configured TTY1 autologin drop-in for instant Hyprland startup and reloaded systemd."
 
-# Enable systemd-oomd.service (PSI verified present; Arch defaults do not force
-# ManagedOOMSwap=kill on slices, making default oomd safe alongside ZRAM)
+# Enable systemd-oomd.service with user-.slice pressure protection (kills runaway hogs before freeze)
+mkdir -p /etc/systemd/oomd.conf.d /etc/systemd/system/user-.slice.d
+backup_file /etc/systemd/oomd.conf.d/10-desktop.conf
+cat <<'EOF' > /etc/systemd/oomd.conf.d/10-desktop.conf
+[OOM]
+DefaultMemoryPressureDurationSec=20s
+EOF
+chmod 0644 /etc/systemd/oomd.conf.d/10-desktop.conf
+
+backup_file /etc/systemd/system/user-.slice.d/50-oomd.conf
+cat <<'EOF' > /etc/systemd/system/user-.slice.d/50-oomd.conf
+[Slice]
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=80%
+EOF
+chmod 0644 /etc/systemd/system/user-.slice.d/50-oomd.conf
+systemctl daemon-reload
+
 if [[ -e /proc/pressure/memory ]]; then
-  systemctl enable --now systemd-oomd.service
-  ok "Enabled and started systemd-oomd.service."
+  systemctl enable systemd-oomd.service
+  systemctl restart systemd-oomd.service
+  ok "Enabled and restarted systemd-oomd.service with user-.slice pressure kill policy."
 else
   warn "/proc/pressure/memory not found; skipping systemd-oomd.service."
 fi
@@ -258,10 +326,10 @@ fi
 
 backup_file /etc/kernel/cmdline
 cat <<'EOF' > /etc/kernel/cmdline
-root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open
+root=PARTUUID=e40d2f19-aab5-4558-a616-57fa2aaa0c3d zswap.enabled=0 rw rootfstype=ext4 loglevel=3 quiet button.lid_init_state=open transparent_hugepage=madvise
 EOF
 chmod 0644 /etc/kernel/cmdline
-ok "Updated /etc/kernel/cmdline with root/zswap + button.lid_init_state=open."
+ok "Updated /etc/kernel/cmdline with root/zswap + button.lid_init_state=open + transparent_hugepage=madvise."
 
 # Disable hibernate/hybrid-sleep/suspend-then-hibernate on ZRAM-only swap
 mkdir -p /etc/systemd/sleep.conf.d
@@ -276,13 +344,13 @@ chmod 0644 /etc/systemd/sleep.conf.d/10-zram-no-hibernate.conf
 # Sanitize /etc/default/grub (remove stale i8042.* flags) and fix /etc/bluetooth mode
 if [[ -f /etc/default/grub ]]; then
   backup_file /etc/default/grub
-  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet button.lid_init_state=open"|' /etc/default/grub
+  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet button.lid_init_state=open transparent_hugepage=madvise"|' /etc/default/grub
 fi
 if [[ -d /etc/bluetooth ]]; then
   chmod 0755 /etc/bluetooth
 fi
 
-# Configure linux-lts.preset for a single clean default UKI (avoids duplicate entries in GRUB 15_uki)
+# Configure linux-lts.preset for both default and fallback UKIs (recovery resilience)
 backup_file /etc/mkinitcpio.d/linux-lts.preset
 cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
 # mkinitcpio preset file for the 'linux-lts' package
@@ -290,7 +358,7 @@ cat <<'EOF' > /etc/mkinitcpio.d/linux-lts.preset
 #ALL_config="/etc/mkinitcpio.conf"
 ALL_kver="/boot/vmlinuz-linux-lts"
 
-PRESETS=('default')
+PRESETS=('default' 'fallback')
 
 #default_config="/etc/mkinitcpio.conf"
 default_uki="/boot/EFI/Linux/arch-linux-lts.efi"
@@ -304,10 +372,10 @@ chmod 0644 /etc/mkinitcpio.d/linux-lts.preset
 
 mkdir -p /boot/EFI/Linux
 rm -f /boot/initramfs-linux-lts.img /boot/initramfs-linux-lts-fallback.img \
-      /boot/EFI/Linux/arch-linux-lts-fallback.efi /boot/EFI/Linux/arch-linux.efi /boot/EFI/Linux/arch-linux-fallback.efi
+      /boot/EFI/Linux/arch-linux.efi /boot/EFI/Linux/arch-linux-fallback.efi
 if [[ "${RUNNING_MODULES_EXIST}" == true ]] && [[ -f /boot/vmlinuz-linux-lts ]]; then
   mkinitcpio -p linux-lts
-  ok "Rebuilt clean arch-linux-lts.efi UKI and removed unused fallback images."
+  ok "Rebuilt default and fallback arch-linux-lts UKIs."
 fi
 
 # ==============================================================================
@@ -327,7 +395,7 @@ if pacman -Q nvidia-open-dkms >/dev/null 2>&1 && ! pacman -Q nvidia-open-lts >/d
   pacman -Rdd --noconfirm nvidia-open-dkms
 fi
 
-pacman -S --needed --noconfirm \
+pacman -Syu --needed --noconfirm \
   linux-lts \
   linux-lts-headers \
   nvidia-open-lts \
@@ -335,11 +403,26 @@ pacman -S --needed --noconfirm \
   thermald \
   python-gobject \
   pacman-contrib \
+  papirus-icon-theme \
   jq \
   uv \
-  btop
+  btop \
+  arch-audit \
+  fwupd \
+  rsync \
+  restic
 
-ok "Stabilization packages and fast CLI/Python tools (nvidia-open-lts, uv, btop) installed."
+ok "Stabilization packages, audit/backup tools (arch-audit, fwupd, rsync, restic), and CLI tools installed."
+
+ORPHANS="$(pacman -Qdtq || true)"
+if [[ -n "${ORPHANS}" ]]; then
+  info "Removing orphaned packages: ${ORPHANS//$'\n'/ }"
+  # shellcheck disable=SC2086
+  pacman -Rns --noconfirm ${ORPHANS}
+  ok "Removed orphaned packages."
+else
+  ok "No orphaned packages to remove."
+fi
 
 systemctl enable --now thermald.service
 systemctl enable NetworkManager-dispatcher.service
@@ -384,9 +467,10 @@ chmod 0644 /etc/xdg/reflector/reflector.conf
 systemctl enable --now reflector.timer
 ok "Configured /etc/xdg/reflector/reflector.conf and enabled reflector.timer."
 
-# Verify single clean UKI exists and is non-empty
+# Verify both default and fallback UKIs exist and are non-empty
 [[ -s /boot/EFI/Linux/arch-linux-lts.efi ]] || die "Expected UKI missing or empty: /boot/EFI/Linux/arch-linux-lts.efi"
-ok "Verified single clean /boot/EFI/Linux/arch-linux-lts.efi (GRUB 15_uki will show only 1 Arch Linux entry)."
+[[ -s /boot/EFI/Linux/arch-linux-lts-fallback.efi ]] || die "Expected fallback UKI missing or empty: /boot/EFI/Linux/arch-linux-lts-fallback.efi"
+ok "Verified /boot/EFI/Linux/arch-linux-lts.efi and fallback UKI."
 
 # ==============================================================================
 # 5. Post-Apply Verification Report
@@ -436,6 +520,8 @@ sysctl \
   kernel.kptr_restrict \
   net.ipv4.conf.all.rp_filter \
   net.ipv4.conf.default.rp_filter \
+  net.ipv4.conf.all.accept_redirects \
+  net.ipv4.conf.all.send_redirects \
   net.core.default_qdisc \
   net.ipv4.tcp_congestion_control
 
