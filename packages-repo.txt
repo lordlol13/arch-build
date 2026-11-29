@@ -1,4 +1,5 @@
 7zip
+arch-audit
 base
 base-devel
 bash-completion
@@ -13,6 +14,7 @@ egl-wayland
 eza
 fastfetch
 fd
+fwupd
 fzf
 gdb
 git
@@ -60,7 +62,9 @@ python-gobject
 python-pip
 quickshell
 reflector
+restic
 ripgrep
+rsync
 rtkit
 slurp
 sof-firmware
